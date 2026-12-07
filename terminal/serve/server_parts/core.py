@@ -96,17 +96,17 @@ def token_limit(value, name: str):
     return int(value)
 
 
-def stop_strings(req: dict) -> list[str]:
-    """The request's stop strings: OpenAI's `stop` (a string or a list of up to 4) or Anthropic's `stop_sequences`
-    (a list).  Empty strings are left out.  A bad value is a ValueError, so a 400 before anything is generated."""
+def stop_strings(req: dict, max_stop: int | None = OPENAI_MAX_STOP) -> list[str]:
+    """The request's stop strings: OpenAI's `stop` (a string or a list of up to `max_stop`) or Anthropic's
+    `stop_sequences` (a list).  Empty strings are left out.  A bad value is a ValueError, so a 400 before anything is generated."""
     req = req or {}
     if req.get("stop") is not None:
         stop = req["stop"]
         stop = [stop] if isinstance(stop, str) else stop
         if not isinstance(stop, list) or not all(isinstance(x, str) for x in stop):
             raise ValueError("stop must be a string or a list of strings")
-        if len(stop) > OPENAI_MAX_STOP:
-            raise ValueError(f"stop takes at most {OPENAI_MAX_STOP} strings")
+        if max_stop is not None and len(stop) > max_stop:
+            raise ValueError(f"stop takes at most {max_stop} strings")
     elif req.get("stop_sequences") is not None:
         stop = req["stop_sequences"]
         if not isinstance(stop, list) or not all(isinstance(x, str) for x in stop):

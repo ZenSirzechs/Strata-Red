@@ -5899,7 +5899,7 @@ class Service:
             # one request at a time (more wait their turn), or "parallel": N batch slots (#465)
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             "requested": getattr(self, "requested_slots", max(1, int(getattr(self.engine, "batch", 0) or 0)))},
-            "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
+            "dialects": ["/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
             "activity": {"requests": totals["requests"] + running,
@@ -7482,6 +7482,104 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         raise lost
 
 
+def completion_chunks(svc: Service, req: dict, ids, max_new: int, cancel: threading.Event,
+                      is_llamacpp: bool = False, prompt_text: str = ""):
+    """Stream chunks for OpenAI POST /v1/completions or llama.cpp POST /completion."""
+    cid, created = "cmpl-" + uuid.uuid4().hex[:24], int(time.time())
+    model = svc.model_for(req)
+    want_progress = bool(req.get("return_progress"))
+    echo = bool(req.get("echo")) and not is_llamacpp and bool(prompt_text)
+    echoed = False
+    answered_done = False
+    born = getattr(svc.engine, "gen", None)
+
+    def make_chunk(text: str, finish=None):
+        if is_llamacpp:
+            return {"content": text, "stop": finish is not None}
+        return {
+            "id": cid, "object": "text_completion", "created": created, "model": model,
+            "choices": [{"text": text, "index": 0, "logprobs": None, "finish_reason": finish}],
+        }
+
+    for kind, x in svc.run(ids, False, None, max_new, req, cancel):
+        born = getattr(svc.engine, "gen", born)
+        if kind == "ping":
+            pp = prompt_progress(svc) if want_progress else None
+            yield None if pp is None else {**make_chunk(""), "prompt_progress": pp}
+        elif kind == "event":
+            ev: Event = x
+            if ev.kind in ("content", "reasoning") and ev.text:
+                text = ev.text
+                if echo and not echoed:
+                    echoed = True
+                    text = prompt_text + text
+                yield make_chunk(text)
+        else:
+            answered_done = True
+            finish = {"cancel": "stop"}.get(x["finish"], x["finish"])
+            pt = x.get("prompt_tokens", len(ids))
+            ct = x["completion_tokens"]
+            if echo and not echoed:
+                echoed = True
+                yield make_chunk(prompt_text)
+            if is_llamacpp:
+                last = {
+                    "content": "", "stop": True,
+                    "stopped_eos": finish == "stop",
+                    "stopped_limit": finish == "length",
+                    "stopping_word": "",
+                    "tokens_cached": x.get("reused") or 0,
+                    "tokens_evaluated": pt,
+                    "tokens_predicted": ct,
+                    "truncated": False,
+                    "model": model,
+                }
+            else:
+                last = make_chunk("", finish)
+                last["usage"] = {
+                    "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct,
+                    "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0},
+                    "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens") or 0},
+                }
+            if x.get("timings"):
+                last["timings"] = x["timings"]
+            yield last
+    if not answered_done and not cancel.is_set():
+        print("[strata] a request ended without an answer and without a finish reason; it is answered as an error", flush=True)
+        ended = svc.end_engine_if_unchanged(born)
+        lost = EngineDied("the engine ended the request without an answer")
+        lost.restarts = bool(ended)
+        raise lost
+
+
+def completion_collect(chunks, is_llamacpp: bool = False) -> dict:
+    """Collect completion_chunks into a single non-streaming JSON response."""
+    texts = []
+    last = None
+    for c in chunks:
+        if c is None:
+            continue
+        last = c
+        if is_llamacpp:
+            if c.get("content"):
+                texts.append(c["content"])
+        else:
+            t = (c.get("choices") or [{}])[0].get("text")
+            if t:
+                texts.append(t)
+    full_text = "".join(texts)
+    if last is None:
+        return {"content": full_text, "stop": True} if is_llamacpp else {"object": "text_completion", "choices": [{"text": full_text, "index": 0, "logprobs": None, "finish_reason": "stop"}]}
+    out = dict(last)
+    if is_llamacpp:
+        out["content"] = full_text
+    else:
+        choice = dict((out.get("choices") or [{}])[0])
+        choice["text"] = full_text
+        out["choices"] = [choice]
+    return out
+
+
 def structured_chunks(chunks, validator):
     """Buffer structured streams so a client never receives unvalidated content.  A turn that calls a tool is not the
     final answer: from its first call on, what was held goes out as it is and the rest streams unchecked, as
@@ -7834,7 +7932,8 @@ def make_handler(svc: Service):
         def _cors(self):
             """#321: CORS headers for an API path (/v1/*) and an origin the config lists in cors_origins - nothing
             otherwise, so a browser keeps every other page away from the API, /settings, /unload and the MCP tools."""
-            if not svc.cors_origins or not self.path.split("?")[0].startswith("/v1/"):
+            p = self.path.split("?")[0]
+            if not svc.cors_origins or not (p.startswith("/v1/") or p == "/completion"):
                 return
             origin = (self.headers.get("Origin") or "").rstrip("/")
             if "*" in svc.cors_origins:
@@ -8386,7 +8485,7 @@ def make_handler(svc: Service):
                 return
             reserved = False
             try:
-                if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/completion", "/v1/completions", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
@@ -8451,7 +8550,7 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
                     check_model = getattr(svc, "check_model", None)
                     if callable(check_model):
                         model_err = check_model(req)
@@ -8460,7 +8559,7 @@ def make_handler(svc: Service):
                                                                  code="model_not_found")
                                        if path == "/v1/responses" else {"error": model_err})
                             return
-                if path in ("/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/completion", "/v1/completions", "/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
@@ -8474,7 +8573,12 @@ def make_handler(svc: Service):
                                                      "the engine again", "type": "server_error"}}
                     self._json(code, body)
                 elif path == "/completion":
-                    self._hy4_flash_completion(req)
+                    if svc.model_arch == "hy4-flash":
+                        self._hy4_flash_completion(req)
+                    else:
+                        self._text_completion(req, is_llamacpp=True)
+                elif path == "/v1/completions":
+                    self._text_completion(req, is_llamacpp=False)
                 elif path == "/v1/chat/completions":
                     self._openai(req)
                 elif path == "/v1/messages":
@@ -8773,6 +8877,15 @@ def make_handler(svc: Service):
                             delta = item["choices"][0]["delta"]
                             content, reasoning = delta.get("content", ""), delta.get("reasoning_content", "")
                             usage, timings = item.get("usage"), item.get("timings")
+                        elif api == "completions":
+                            content, reasoning = item["choices"][0].get("text", ""), ""
+                            usage, timings = item.get("usage"), item.get("timings")
+                        elif api == "llamacpp":
+                            content, reasoning = item.get("content", ""), ""
+                            usage = ({"prompt_tokens": item["tokens_evaluated"], "completion_tokens": item["tokens_predicted"],
+                                      "total_tokens": item["tokens_evaluated"] + item["tokens_predicted"]}
+                                     if "tokens_evaluated" in item else None)
+                            timings = item.get("timings")
                         elif api == "responses":
                             kind = item["type"]
                             content = item["delta"] if kind == "response.output_text.delta" else ""
@@ -8969,6 +9082,95 @@ def make_handler(svc: Service):
                 self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
+
+        def _text_completion(self, req, is_llamacpp=False):
+            """POST /v1/completions (OpenAI legacy) and POST /completion (llama.cpp raw text completion)."""
+            req = svc.with_shared(req, "openai")
+            bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
+            prompt = req.get("prompt", "")
+            prompt_text = ""
+            if isinstance(prompt, str):
+                prompt_text = prompt
+                ids = svc.tok.encode(prompt, parse_special=True)
+            elif isinstance(prompt, list):
+                if prompt and all(isinstance(p, int) and not isinstance(p, bool) for p in prompt):
+                    ids = list(prompt)
+                elif all(isinstance(p, str) for p in prompt):
+                    prompt_text = "".join(prompt)
+                    ids = svc.tok.encode(prompt_text, parse_special=True)
+                else:
+                    raise ValueError("prompt must be a string, list of strings, or list of token ids")
+            else:
+                raise ValueError("prompt must be a string or list")
+            if not ids:
+                raise ValueError("prompt cannot be empty")
+            svc.load()
+            limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
+            limit_old = token_limit(req.get("max_tokens"), "max_tokens")
+            limit_pred = token_limit(req.get("n_predict"), "n_predict") if is_llamacpp else 0
+            max_new = limit_new or limit_old or limit_pred or 0
+            refuse_for_split(svc.engine, req)
+            bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
+            stops = stop_strings(req, max_stop=None)
+            if req.get("stop") is not None:
+                req = {k: v for k, v in req.items() if k != "stop"}
+                req["stop_sequences"] = stops
+            check_request_sampling(req)
+            svc.validate_loop_request(req)
+            ctx = svc.engine.max_context
+            if ctx <= 0:
+                ctx = getattr(svc.engine, "known_ctx", 0)
+            if ctx <= 0:
+                raise EngineStarting("the engine is starting (a minute or two); try again shortly")
+            room = ctx - CTX_SLACK - len(ids)
+            if room < 1:
+                raise ValueError(f"prompt ({len(ids)} tokens) leaves no room to answer in the context ({ctx}); requests are never truncated")
+            if max_new <= 0:
+                max_new = room
+            elif max_new > room:
+                if not svc.fit_max_tokens:
+                    raise ValueError(f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context ({ctx}); requests are never truncated. Send a smaller max_tokens (at most {max(0, room)} here)")
+                max_new = max(1, room)
+            cancel = threading.Event()
+            self._watch_client(cancel)
+            chunks = completion_chunks(svc, req, ids, max_new, cancel, is_llamacpp=is_llamacpp, prompt_text=prompt_text)
+            chunks = self._capture(chunks, "llamacpp" if is_llamacpp else "completions")
+            if not req.get("stream"):
+                return self._json(200, completion_collect(chunks, is_llamacpp=is_llamacpp))
+            self._sse()
+            stream_options = req.get("stream_options")
+            split_usage = (not is_llamacpp) and isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
+            try:
+                for c in chunks:
+                    if c is None:
+                        self.wfile.write(b": keep-alive\n\n")
+                    elif split_usage and c.get("usage") is not None:
+                        head = {k: v for k, v in c.items() if k != "usage"}
+                        tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
+                                "choices": [], "usage": c["usage"]}
+                        for part in (head, tail):
+                            self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                    else:
+                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                    self.wfile.flush()
+                if not is_llamacpp:
+                    self.wfile.write(b"data: [DONE]\n\n")
+            except OSError:
+                self._note(outcome="disconnected")
+                svc.note_client_disconnect(cancel)
+                chunks.close()
+            except EngineDied as e:
+                self._chat_failed(died_note(e))
+            except QueueWaitExpired as e:
+                self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
+            except ValueError as e:
+                self._chat_failed(str(e))
+            except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
+                self._chat_failed(str(e))
+            except ClientGone:
+                raise
+            except Exception:
+                self._chat_failed(self._stream_crashed())
 
         def _responses_ready(self, req, events):
             """Send a finished Responses result that did not run on the engine."""
@@ -10488,7 +10690,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.start_idle_unload()
     svc.start_vision_idle()
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
-    print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
+    print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, /v1/completions, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if svc.has_vision() else ''}"
           f"{', API key required' if svc.api_key else ''})", flush=True)
     print(f"       open http://{here}:{bound_port}/ in a browser to chat; close this window to stop the model", flush=True)
