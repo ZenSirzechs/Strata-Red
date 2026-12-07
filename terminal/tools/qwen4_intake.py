@@ -448,9 +448,15 @@ MMVQ = {2, 6, 7, 8, 11, 12, 13, 14, 20, 23, 42, 16, 17, 18, 21, 22, 29}        #
 BACKEND_LISTS = {
     # src/kernels/cuda/iq_kernels.cu: STRATA_GU_FMTS / STRATA_D_FMTS (STRATA_Q6K_EXPERTS=ON, the default) and is_iq().  The HIP
     # build compiles this same file: AMD gfx11 / gfx12 / gfx1151 differ in kernel modes and speed, not in this list.
-    "cuda": {"gu": {16, 17, 18, 20, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 6, 2, 3, 8, 40, 144, 145, 147, 148, 149},
-             "down": {18, 20, 21, 23, 42, 7, 6, 10, 11, 12, 2, 3, 8, 13, 14, 40, 144, 146, 147, 148, 149},
-             "is_iq": {16, 17, 18, 20, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 7, 6, 2, 3, 8, 40, 144, 145, 146, 147, 148, 149},
+    # 16 / 17 / 22 (IQ2_XXS / IQ2_XS / IQ2_S) came to the CUDA down list with the GSQ-RCO packs: RCO gives the down projections more bits than gate/up, so a
+    # GSQ-RCO layer often has a 2-bit down under a 3-bit gate/up (Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS: 1 + 1 + 4 of its 40 layers).  The staged launches
+    # (STRATA_D_EXPDEC / D_LDS / D_SM86 / D_WS in iq_kernels.cu) name their types one by one and do not take them: those downs run native_down_multi_kernel.
+    # 19 (IQ1_S) joined both lists with the same packs: Qwen4-35B-A3B-GSQ-RCO-IQ2_S has IQ1_S gate/up over 3 layers and Q2_K_XL on gate/up and down.
+    # It shares iq1s_grid_gpu with IQ1_M (29) but carries its own fp16 d and one scale/sign per 32-value sub-block; kSplit<19> is false, so it runs
+    # native_gu_kernel / native_down_kernel, and the prompt i8 kernels (i8_gu_type / i8_d_type) decline it to the FP16 dequant path (dq_iq1_s).
+    "cuda": {"gu": {16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 6, 2, 3, 8, 40, 144, 145, 147, 148, 149},
+             "down": {18, 19, 20, 21, 23, 42, 7, 6, 10, 11, 12, 2, 3, 8, 13, 14, 40, 144, 146, 147, 148, 149, 16, 17, 22},
+             "is_iq": {16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 7, 6, 2, 3, 8, 40, 144, 145, 146, 147, 148, 149},
              "mmvq": MMVQ, "embed_extra": {30, 14}},
     # sycl/src/kernels/cuda/iq_kernels.dp.cpp (the SYCL port; supports NVFP4 type 40, no Gyro-L pair-trellis types)
     "sycl": {"gu": {16, 17, 18, 20, 21, 22, 23, 29, 42, 12, 13, 14, 6, 2, 3, 8, 40, 144, 145},
@@ -840,9 +846,25 @@ def drafter_report(files: list[FileInfo]) -> dict:
                         "notes": ["drafter blocks %s of arch '%s': the Flash-Next drafter is packed by tools/mtp_pack.py (not checked here)" % (blks, _arch_of(md))]}}
 
 
+def _shard_published_apart(others: list[FileInfo], sc: int, total, names: dict) -> FileInfo | None:
+    """A shard a repo publishes as a file of its own, under its own name.  The GSQ-RCO packs keep the n-gram table in ngram/<model>-ngram-BF16.gguf: its
+    header says it is shard 2 of 2, but it carries no architecture and no tokenizer of its own, so group_sets cannot join it to the model and the set looks
+    broken.  It counts when it names no architecture, declares this set's shard count, and brings the tensor total up to split.tensors.count."""
+    if not isinstance(total, int):
+        return None
+    for o in others:
+        # the same split set, said by the file itself: the same shard count and the same tensor total (a table of another model in the same folder says
+        # another total, so it is not taken: 912 here, 1,224 for Qwen3.8-Flash-Next-GSQ-RCO)
+        if o.md.get("split.count") == sc and o.md.get("split.tensors.count") == total and not _arch_of(o.md) \
+                and len(set(names) | {t.name for t in o.tensors}) >= total:
+            return o
+    return None
+
+
 def analyse_set(files: list[FileInfo], siblings: list[str] | None = None, build_tokenizer: bool = True,
-                projectors: list[dict] | None = None) -> dict:
-    """The report for one set of files (the shards of one model).  Reads nothing but what the headers already hold."""
+                projectors: list[dict] | None = None, others: list[FileInfo] | None = None) -> dict:
+    """The report for one set of files (the shards of one model).  Reads nothing but what the headers already hold.  `others` are the other model files of
+    the same run, by name only for the drafter search and in full for the split search below."""
     md = files[0].md
     arch = _arch_of(md)
     names: dict[str, list[int]] = {}
@@ -861,13 +883,19 @@ def analyse_set(files: list[FileInfo], siblings: list[str] | None = None, build_
     sc = md.get("split.count")
     if isinstance(sc, int) and sc > 1:
         nos = sorted(f.md.get("split.no") for f in files)
-        if nos != list(range(sc)):
-            split["complete"] = False
-            split["problems"].append("shards present: %s of %d" % ([n + 1 for n in nos if isinstance(n, int)], sc))
         total = md.get("split.tensors.count")
-        if isinstance(total, int) and total != len(names):
-            split["complete"] = False
-            split["problems"].append("split.tensors.count is %d, the shards hold %d" % (total, len(names)))
+        apart = None if (nos == list(range(sc)) and (not isinstance(total, int) or total == len(names))) \
+            else _shard_published_apart(others or [], sc, total, names)
+        if apart is not None:            # the shard is there, only under its own name: the set is complete, one file of it just stands beside the model
+            split["published_apart"] = {"file": os.path.basename(apart.name), "shard": (apart.md.get("split.no") or 0) + 1,
+                                        "tensors": len(apart.tensors), "size": apart.size}
+        else:
+            if nos != list(range(sc)):
+                split["complete"] = False
+                split["problems"].append("shards present: %s of %d" % ([n + 1 for n in nos if isinstance(n, int)], sc))
+            if isinstance(total, int) and total != len(names):
+                split["complete"] = False
+                split["problems"].append("split.tensors.count is %d, the shards hold %d" % (total, len(names)))
     elif len(files) > 1:
         split["problems"].append("several files but no split.count key")
     rep["split"] = split
@@ -1009,6 +1037,10 @@ def verdict(rep: dict, arch: str | None) -> dict:
     # ---- split, projector
     if not rep["split"]["complete"]:
         blockers.append("split set incomplete: " + "; ".join(rep["split"]["problems"]))
+    elif rep["split"].get("published_apart"):
+        apart = rep["split"]["published_apart"]
+        notes.append("%s is shard %d of %d of this model, published under its own name (%d tensors, %.1f GB): the weights in the shards here are complete"
+                     % (apart["file"], apart["shard"], rep["split"]["count"], apart["tensors"], apart["size"] / 1e9))
     for pr in rep["projectors"]:
         if not pr["supported"]:
             warnings.append("picture reader %s has projector type %r, not %s: pictures off (a new vision tower)" % (pr["file"], pr["projector_type"], pr["ours"]))
@@ -1167,7 +1199,14 @@ def run(infos: list[FileInfo], build_tokenizer: bool = True) -> dict:
             reps.append(drafter_report(s))
             continue
         pr = [projector_report(p) for p in projectors]
-        reps.append(analyse_set(s, siblings=names, build_tokenizer=build_tokenizer, projectors=pr))
+        mine = {id(f) for f in s}
+        reps.append(analyse_set(s, siblings=names, build_tokenizer=build_tokenizer, projectors=pr,
+                                others=[f for f in models if id(f) not in mine]))
+    claimed = {(r.get("split") or {}).get("published_apart", {}).get("file") for r in reps} - {None}
+    for r in reps:                                  # a file another set already recognised as its shard published apart is not a model of its own
+        if r.get("files") and {os.path.basename(f["name"]) for f in r["files"]} <= claimed:
+            r["verdict"] = {"case": "-", "reading": "not a model of its own: another set here is this file's model, and this file is its shard", "path": None,
+                            "backends": [], "blockers": [], "warnings": [], "shape_fields_that_differ": [], "notes": []}
     if not models:
         reps = [{"architecture": "clip", "projectors": [projector_report(p) for p in projectors],
                  "verdict": {"case": "-", "reading": "picture readers only: no model in this input", "blockers": [], "warnings": [], "notes": []}}]

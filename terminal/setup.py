@@ -10204,10 +10204,11 @@ def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool) -> list:
 
 
 def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
-    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
+    """Compile a shape engine locally from `engine/` when `--build` is passed (#6588): `hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`,
+    `ling32` -> `strata-ling32`, and `q4_lite` -> the Strata engine `strata` at the q4_lite geometry (the Qwen4 GGUF builds, including the GSQ-RCO packs).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
-    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, shape_engine.Q4_LITE_SHAPE):
         return None
     src = engine_src()
     if not (src / "CMakeLists.txt").is_file():
@@ -10234,6 +10235,18 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         cfg_cmd += ["-DSTRATA_BUILD_LING32=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         cfg_cmd += ["-DLING32_CUDA=ON", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF"]       # NVIDIA only for now (P4 brings the other backends)
         target = "strata-ling32"
+    elif shape == shape_engine.Q4_LITE_SHAPE:
+        # q4_lite is the Strata engine compiled for the q4_lite geometry, not a program of its own: the `strata` target, the geometry
+        # from cmake/strata_geometry.cmake.  STRATA_NATIVE_EXPERTS and STRATA_Q6K_EXPERTS are ON by default (the expert kernels, incl. the
+        # GSQ-RCO packs' 2-bit downs and IQ1_S); STRATA_PORTABLE stays off, a local build is for this PC.
+        cfg_cmd += ["-DSTRATA_GEOMETRY=q4_lite", "-DSTRATA_BUILD_TESTS=OFF"]
+        if hip:
+            cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
+        elif sys.platform == "darwin":
+            cfg_cmd += ["-DSTRATA_ENABLE_METAL=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
+        else:
+            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
+        target = "strata"
     else:
         cfg_cmd += ["-DSTRATA_BUILD_INKLING=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
@@ -10268,12 +10281,13 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
 
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     """Step 4 for a model that runs on the engine of its own shape (a Qwen4 model whose geometry is not Flash-Next's: strata_control/shape_engine.py). That engine is a
-    separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` locally (#6588)."""
+    separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles it locally (#6588): `strata-hy4` / `strata-inkling` /
+    `strata-ling32`, and for `q4_lite` the Strata engine `strata` at the q4_lite geometry."""
     shape = SHAPE_ENGINE["shape"]
     llama = llama_cpp_if_here()
     if getattr(a, "build", False) and not CONTROL:
         from strata_control import shape_engine
-        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, shape_engine.Q4_LITE_SHAPE):
             eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
             if eng is not None:
                 exe_path = eng / shape_engine.exe_name(shape)
@@ -11708,7 +11722,10 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
         slots = F.gguf_expert_slots(vram_gib)
         warnings.append(f"A card of {vram_gib:.0f} GB holds only part of {build}" + (f" (about {slots} of the {F.GGUF_EXPERT_SLOTS_TOTAL} expert slots)" if slots else "") + "; the rest of the model is read from RAM, which is slower.")
     if not unified and ram_gib is not None and float(ram_gib) < F.GGUF_RAM_NEED_GIB and mode != "drive":
-        warnings.append(f"{build} runs best with about {F.GGUF_RAM_NEED_GIB:.0f} GB of RAM (the experts that do not fit the card and the 10.7 GiB PLE table are held there); this PC has {float(ram_gib):.0f} GB, so it may be slow.")
+        warnings.append(f"{build} runs best with about {F.GGUF_RAM_NEED_GIB:.0f} GB of RAM (the experts that do not fit the card and the "
+                        f"{F.gguf_ple_bytes(build) / 2 ** 30:.1f} GiB n-gram table are held there); this PC has {float(ram_gib):.0f} GB, so it may be slow.")
+    if (note := qwen4_family.gsq_engine_note(build)):      # GSQ-RCO's 2-bit down experts need an engine that has their kernels (GSQ_ENGINE_MIN)
+        warnings.append(note)
     dl = qwen4_gguf_download_gb(vision, mtp, loop, build)
     if disk_free_gb is not None and disk_free_gb < dl + F.DISK_MARGIN_GB:
         warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
@@ -11717,17 +11734,19 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
 
 
 def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
-    """Where one file of a GGUF build comes from: a source the person or the feed lists it under (qwen4_family.sources files map), then Unsloth's Hugging Face repo."""
+    """Where one file of a GGUF build comes from: a source the person or the feed lists it under (qwen4_family.sources files map), then the repo this build's
+    file lives in (Unsloth's repo for the shared files, ISTA-DASLab's for the GSQ-RCO build's own shard and n-gram table)."""
     name = qwen4_family.gguf_files(build)[role][0]
     remote = qwen4_family.gguf_remote(build).get(role, name)
+    repo, revision = qwen4_family.gguf_repo(role, build)
     out: list = []
     for src in qwen4_family.sources():
         listed = (src.get("files") or {}).get(name)
         if listed:
             out += [listed] if isinstance(listed, str) else list(listed)
-    if model_source() == "modelscope":                 # --source modelscope: ModelScope's copy first (its files are the same bytes: size and SHA-256 are the pinned ones, checked after the download), Hugging Face after it
-        out.append(ms_url(qwen4_family.GGUF_REPO, remote))
-    out.append(f"{hf_endpoint()}/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION or 'main'}/{remote}")      # (HF_ENDPOINT: a mirror chosen on purpose)
+    if model_source() == "modelscope" and repo == qwen4_family.GGUF_REPO:
+        out.append(ms_url(repo, remote))
+    out.append(f"{hf_endpoint()}/{repo}/resolve/{revision or 'main'}/{remote}")      # (HF_ENDPOINT: a mirror chosen on purpose)
     return out
 
 
@@ -12024,9 +12043,9 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
 
 
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
-    """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
-    the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
-    qwen4_family.gguf_engine_args (the same for every quant)."""
+    """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS -- Unsloth's quants -- or ISTA-DASLab's GSQ-RCO packs, IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S, community-supported), run by the same engine of the shape
+q4_lite: the two published parts (the second holds the PLE table: Unsloth's shard 2, shared by the three Unsloth quants, or GSQ-RCO's own n-gram table), the picture reader and the MTP drafter when wanted,
+the trunk view and the pack prepared at install, the engine arguments from qwen4_family.gguf_engine_args (the same shape for every quant)."""
     qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + model + " file for the engine", model)       # before anything is downloaded
     if ple_asked:
         warn(f"--ple does not apply to {model}: its second file holds the PLE table")

@@ -531,8 +531,8 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         if chose4 and s.family:
             out.append(Notice("warn", f"{', '.join(chose4)} {'is' if len(chose4) == 1 else 'are'} for Qwen4-35B-A3B only and {'is' if len(chose4) == 1 else 'are'} not used with this model.", ""))
         return out
-    from strata_control import qwen4_family as _q4f                  # the GGUF builds: one list (qwen4_family.GGUF_BUILDS)
-    if s.model in _q4f.GGUF_BUILDS:      # Unsloth's GGUF builds (qwen4_family.GGUF_BUILDS): never recommended, their own memory estimate (qwen4_fit.gguf_plan), no PLE file of their own
+    from strata_control import qwen4_family as _q4f
+    if _q4f.is_gguf_build(s.model):                                 # the GGUF builds (qwen4_family.GGUF_BUILDS: Unsloth + ISTA-DASLab's GSQ-RCO)
         return _check_qwen4_gguf(s, vram_gb=vram_gb, ram_gb=ram_gb, disk_free_gb=disk_free_gb, unified=unified, vendor=vendor, cards=cards)
     be = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
     try:
@@ -573,8 +573,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
 
 
 def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, unified=False, vendor=None, cards=None) -> list[Notice]:
-    """Qwen4-35B-A3B's Unsloth GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS; community-supported; the same engine, one rule for all three): the card's engine row (no memory paragraph: the owner's rule), the K/V word,
-    the --ple word that does not apply, and the Loop help."""
+    """Qwen4-35B-A3B's GGUF builds (Unsloth's and ISTA-DASLab's GSQ-RCO packs; community-supported): the card's engine row, the K/V word, the --ple word that does not apply, and the Loop help."""
     out: list[Notice] = []
     try:
         from strata_control import qwen4_family, qwen4_fit
@@ -596,6 +595,8 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
             row = qwen4_fit.engine_pick("hip" if v == "amd" else "sycl" if v == "intel" else "cuda", c.get("arch") or c.get("gfx") or c.get("cc"))
             if not row.get("supported"):
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
+    if (note := qwen4_family.gsq_engine_note(build)):      # GSQ-RCO's 2-bit down experts need an engine that has their kernels (qwen4_family.GSQ_ENGINE_MIN)
+        out.append(Notice("warn", note, ""))
     if s.ple:
         out.append(Notice("warn", f"--ple is not used with {title}: its PLE table is in the second file.", ""))
     if s.loop == "on":

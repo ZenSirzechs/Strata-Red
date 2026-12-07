@@ -56,7 +56,7 @@ def qwen4_switch(released: bool):
 class Table(unittest.TestCase):
     def test_the_family_matches_the_data(self):
         fam = setup.QWEN4_FAMILIES["qwen4-35b-a3b"]
-        self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"])
+        self.assertEqual(list(fam["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S"])
         self.assertEqual((fam["arch"], fam["tag"], fam["name"], fam["title"]), (qwen4_family.ARCH, "qwen4-35b-a3b-", "qwen4-35b-a3b", "Qwen Qwen4-35B-A3B"))
         self.assertTrue(fam["qwen4"])
         for name, (size, sha) in qwen4_family.FILES.items():
@@ -578,9 +578,9 @@ class GgufBuild(unittest.TestCase):
                             fh.truncate(qwen4_family.size_of(qwen4_family.MTP_FILE))          # sparse: the pinned size, no data
             unpinned = pins or {r: (v[0], None, None) for r, v in qwen4_family.gguf_files(model).items()}      # the fixtures are a few bytes: the real pins would refuse them
             _kind = qwen4_family.gguf_ple_kind(model)                                                          # the PLE shard of the quant: pinned in GGUF_PLE_SHARDS, so the fixture unpins it there too
-            ple_row = {_kind: qwen4_family.GGUF_PLE_SHARDS[_kind][:1] + (None, None) + qwen4_family.GGUF_PLE_SHARDS[_kind][3:]}
-            quant_row = {"shard1": unpinned["shard1"]}                                                          # another quant's shard 1 lives in the per-quant table
-            with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {"STRATA_SOURCE": "huggingface"}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned if model == qwen4_family.GGUF_BUILD else {k: v for k, v in unpinned.items() if k != "shard1"}), \
+            ple_row = {_kind: qwen4_family.GGUF_PLE_SHARDS[_kind][:1] + (None, None) + qwen4_family.GGUF_PLE_SHARDS[_kind][3:]} if _kind in qwen4_family.GGUF_PLE_SHARDS else {}
+            quant_row = {r: unpinned[r] for r in ("shard1", "shard2") if qwen4_family.GGUF_QUANTS[model].get(r)}   # a quant's shard 1 lives in the per-quant table; a build that publishes its own second file (the GSQ-RCO packs' n-gram table) lives there too
+            with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned if model == qwen4_family.GGUF_BUILD else {k: v for k, v in unpinned.items() if k != "shard1"}), \
                     mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), mock.patch.dict(qwen4_family.GGUF_PLE_SHARDS, ple_row), qwen4_switch(False):
                 if source:
                     os.environ[qwen4_family.SOURCE_ENV] = "https://example.invalid/x"
@@ -684,8 +684,8 @@ class GgufBuild(unittest.TestCase):
         self.assertFalse(setup.qwen4_defer_drafter(ns(mtp=None, drafting="on"), "auto", True))
         self.assertTrue(setup.qwen4_defer_drafter(ns(mtp=None, drafting="auto"), "auto", True))
 
-    def test_the_family_lists_six_builds_and_the_rule_never_recommends_an_unsloth_quant(self):
-        self.assertEqual(list(setup.QWEN4_FAMILIES["qwen4-35b-a3b"]["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"])
+    def test_the_family_lists_thirteen_builds_and_the_rule_never_recommends_a_gguf_quant(self):
+        self.assertEqual(list(setup.QWEN4_FAMILIES["qwen4-35b-a3b"]["models"]), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S"])
         for vram, ram in ((8.0, 16), (16.0, 32), (24.0, 64), (32.0, 128), (96.0, 256)):
             self.assertNotIn(qwen4_fit.recommend(vram, ram)["build"], qwen4_family.GGUF_BUILDS)
         self.assertEqual(qwen4_family.model_key("UD-Q4_K_XL"), "qwen4-35b-a3b-ud-q4_k_xl")
@@ -722,15 +722,15 @@ class GgufBuild(unittest.TestCase):
         self.assertTrue(any("no pinned size or SHA-256" in s for s in says), says)     # nothing is verified by hash yet: said plainly
 
     def test_each_quant_installs_with_the_same_flow_and_its_own_files(self):
-        for quant in ("UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"):
+        for quant in qwen4_family.GGUF_BUILDS:
             with self.subTest(quant=quant):
                 rc, w, says, ran, downloaded, root = self.run_install(model=quant)
                 self.assertEqual(rc, 0)
                 cfg, low = w["cfg"], quant.lower()
                 folder = root / "models" / "qwen4-35b-a3b"
                 trunk = folder / qwen4_family.gguf_trunk_view(quant)
-                self.assertEqual(trunk.name, f"trunk40-{quant}.gguf")                               # its own trunk view: two quants share one folder
-                shard2 = folder / qwen4_family.gguf_files(quant)["shard2"][0]                       # the PLE shard of this quant (IQ4_NL / Q5_1 / Q8_0: qwen4_family.GGUF_PLE_SHARDS)
+                self.assertEqual(trunk.name, qwen4_family.GGUF_TRUNK_VIEW if quant == qwen4_family.GGUF_BUILD else f"trunk40-{quant}.gguf")   # the default keeps its old name; every other quant has its own view: two quants share one folder
+                shard2 = folder / qwen4_family.gguf_files(quant)["shard2"][0]                      # this quant's second file: Unsloth's shard 2 (or PLE shard), or the GSQ-RCO pack's own n-gram table
                 mmproj = folder / qwen4_family.GGUF_FILES["mmproj"][0]
                 pack = root / "data" / "packs" / f"qwen4-35b-a3b-{low}"
                 self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE, vision=mmproj, ctx=65536, vram_gb=24.0, ram_gb=64))
@@ -746,11 +746,12 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
                 self.assertEqual(ran[0][2:], ["--gguf", str(folder / qwen4_family.GGUF_QUANTS[quant]["shard1"][0]), "--out", str(trunk)])
                 self.assertEqual(ran[1][ran[1].index("--gguf") + 1], str(trunk))
-                self.assertEqual(len(downloaded), 3)                                                          # shard 1 of this quant, the shared shard 2, the picture reader
-                self.assertTrue(any(u.endswith(f"/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf") for u in downloaded), downloaded)
-                self.assertTrue(any(u.endswith("/" + qwen4_family.gguf_remote(quant)["shard2"]) for u in downloaded), downloaded)      # shard 2: one file, fetched once
-                self.assertTrue(all(f"/resolve/{qwen4_family.GGUF_REVISION}/" in u for u in downloaded), downloaded)                              # every file at the one pinned revision
-                self.assertTrue(any(f"{quant} (Unsloth GGUF)" in s or f"Unsloth's {quant} GGUF" in s for s in says), says)
+                self.assertEqual(len(downloaded), 3)                                                          # shard 1 of this quant, this quant's second file, the picture reader
+                for role in ("shard1", "shard2", "mmproj"):                                                 # each from its own source at its own pinned revision: Unsloth's folder, the GSQ-RCO repo, the shared picture reader
+                    repo, revision = qwen4_family.gguf_repo(role, quant)
+                    self.assertTrue(any(u.endswith(f"/{repo}/resolve/{revision}/{qwen4_family.gguf_remote(quant)[role]}") for u in downloaded), (role, downloaded))
+                maker = "Unsloth" if qwen4_family.gguf_repo("shard1", quant)[0] == qwen4_family.GGUF_REPO else "ISTA-DASLab"   # the one line naming who made this quant
+                self.assertTrue(any(f"{maker}'s {quant} GGUF" in s for s in says), says)
 
     def test_the_second_quant_finds_the_shared_files_already_there(self):
         for quant in ("UD-IQ4_XS", "UD-IQ3_XXS"):
@@ -761,16 +762,32 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(setup.qwen4_gguf_urls("shard1", quant)[-1], f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION}/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf")
 
     def test_the_quant_table_has_every_pin_filled(self):
-        self.assertEqual(qwen4_family.GGUF_BUILDS, ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"))
+        self.assertEqual(qwen4_family.GGUF_BUILDS, ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S"))
         self.assertEqual(set(qwen4_family.GGUF_QUANTS), set(qwen4_family.GGUF_BUILDS))
+        self.assertIn(qwen4_family.GSQ_BUILD, qwen4_family.GGUF_BUILDS)      # the line the app test reads as text names the same build as the constant
         self.assertEqual(qwen4_family.GGUF_BUILD, qwen4_family.GGUF_BUILDS[0])                      # the default pick keeps the old name
         self.assertEqual(qwen4_family.GGUF_FILES["shard1"], qwen4_family.GGUF_QUANTS["UD-Q4_K_XL"]["shard1"])
         self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"))
         self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ3_XXS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"))
+        # GSQ-RCO: its shard 1 and its own n-gram table (the repo publishes no -00002-of-00002 file; the table is the second shard, under ngram/), and the
+        # trunk view / dense.bin that terminal/tools/qwen4_split_gguf.py and tools/iq_pack.py wrote from that shard on 2026-12-06
+        g = qwen4_family.GGUF_QUANTS[qwen4_family.GSQ_BUILD]
+        self.assertEqual(g["shard1"], ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15_537_914_144, "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"))
+        self.assertEqual(g["shard2"], ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"))
+        self.assertEqual((g["trunk_view"], g["pack"]), (15_051_128_128, 1_868_714_496))
+        self.assertEqual((g["repo"], g["revision"]), ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "e16ce2d2a5dd6d30fbb0b65b53b98043a484ffce"))
+        # the three packs added alongside IQ3_XXS: shard 1 pinned from the repo's API (size + LFS sha256); they share IQ3_XXS's n-gram table
+        self.assertEqual(qwen4_family.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["shard1"], ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_840, "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"))
+        self.assertEqual(qwen4_family.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["shard1"], ("Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf", 14_462_927_136, "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d"))
+        self.assertEqual(qwen4_family.GGUF_QUANTS["GSQ-RCO-IQ3_S"]["shard1"], ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_728, "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"))
+        for b in ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_S"):
+            self.assertEqual(qwen4_family.GGUF_QUANTS[b]["shard2"], g["shard2"], b)          # the same n-gram table, one download per folder
+            self.assertEqual(qwen4_family.gguf_files(b)["shard2"], g["shard2"], b)
+        self.assertEqual((qwen4_family.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["trunk_view"], qwen4_family.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["pack"]), (12_899_605_824, 1_868_714_496))   # IQ2_S measured on this machine 2026-12-06 (setup ran it); Q2_K_XL and IQ3_S are still estimates
         for b, q in qwen4_family.GGUF_QUANTS.items():
             name, size, sha = q["shard1"]
             self.assertTrue(size and re.fullmatch(r"[0-9a-f]{64}", sha), b)
-            self.assertEqual(qwen4_family.gguf_title(b), f"{b} (Unsloth GGUF)")
+            self.assertEqual(qwen4_family.gguf_title(b), f"{b} ({'ISTA-DASLab' if b.startswith('GSQ-RCO-') else 'Unsloth'} GGUF)")
             self.assertEqual(qwen4_family.gguf_pack_name(b), f"pack-{b}")
             self.assertEqual(qwen4_family.build_of_gguf_file(name), b)
             self.assertEqual(qwen4_family.build_of_gguf_file("/x/" + qwen4_family.gguf_trunk_view(b)), b)
@@ -778,7 +795,14 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(qwen4_family.build_of_model_name("qwen4-35b-a3b-" + b.lower()), b)
             self.assertTrue(qwen4_family.is_gguf_build(b) and qwen4_family.is_qwen4_model_path(name))
             self.assertEqual(qwen4_family.gguf_files_of(True, build=b)[0], name)
-        self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), 6)
+        self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), 10)
+        self.assertEqual(qwen4_family.gguf_trunk_view(qwen4_family.GSQ_BUILD), "trunk40-GSQ-RCO-IQ3_XXS.gguf")
+        self.assertEqual(qwen4_family.gguf_repo("shard1", qwen4_family.GSQ_BUILD), (qwen4_family.GSQ_REPO, qwen4_family.GSQ_REVISION))
+        self.assertEqual(qwen4_family.gguf_repo("shard2", qwen4_family.GSQ_BUILD), (qwen4_family.GSQ_REPO, qwen4_family.GSQ_REVISION))
+        self.assertEqual(qwen4_family.gguf_repo("mmproj", qwen4_family.GSQ_BUILD), (qwen4_family.GGUF_REPO, qwen4_family.GGUF_REVISION))      # the picture reader is the shared file
+        self.assertEqual(qwen4_family.gguf_repo("shard1", "UD-IQ3_XXS"), (qwen4_family.GGUF_REPO, qwen4_family.GGUF_REVISION))
+        self.assertEqual(setup.qwen4_gguf_urls("shard2", qwen4_family.GSQ_BUILD)[-1],
+                         f"https://huggingface.co/{qwen4_family.GSQ_REPO}/resolve/{qwen4_family.GSQ_REVISION}/ngram/Qwen4-35B-A3B-ngram-BF16.gguf")
         self.assertEqual(qwen4_family.gguf_trunk_view("UD-Q4_K_XL"), qwen4_family.GGUF_TRUNK_VIEW)          # an earlier install is still found
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, qwen4_family.GGUF_BUILDS)
         for b in qwen4_family.GGUF_BUILDS:                                                                  # the same engine argv for every quant: only the trunk's name differs
@@ -815,19 +839,34 @@ class GgufBuild(unittest.TestCase):
             small = setup.qwen4_gguf_advise(8.0, 16.0, build=b)
             self.assertEqual(small["mode"], "drive")
             self.assertTrue(small["warnings"] and small["warnings"][0].startswith(b), b)
-            self.assertEqual(setup.qwen4_gguf_advise(None, 192.0, unified=True, build=b)["mode"], "unified")
+            unified = setup.qwen4_gguf_advise(None, 64.0, unified=True, build=b)
+            # the five smaller Unsloth quants (up to UD-Q6_K_XL) and the two smaller GSQ-RCO packs (IQ2_S, Q2_K_XL) sit in a 64 GB unified pool; IQ3_XXS, IQ3_S and Q8 do not,
+            # because the n-gram table is BF16 (41 GB) / larger weights: said plainly, never refused
+            self.assertEqual(unified["mode"], "drive" if b in ("UD-Q8_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S") else "unified", b)
         self.assertEqual(qwen4_fit.gguf_plan(12.0, 64.0, ctx=131072, build="UD-IQ3_XXS")[2], "hybrid")      # a 12 GB card: the experts that do not fit stream from RAM (4947 of 10240 slots measured)
         for b in qwen4_family.GGUF_BUILDS:                                                                  # the K/V step-down and 1M context go through the same fit for every quant
             kv, stepped = qwen4_fit.kv_step_down(b, 1048576, 24.0, 64.0, kv="int8", ready=["int8", "k8v4", "q4_0"])
             self.assertIn(kv, ("int8", "k8v4", "q4_0"))
             self.assertTrue(qwen4_fit.kv_fits(b, 131072, 48.0, 128.0, "int8", mtp=True))
 
+    def test_the_gsq_builds_say_what_their_engines_need(self):
+        # the GSQ-RCO quantizer puts 2-bit i-quants on down projections, which the engine only has kernels for in this source tree (qwen4_family.GSQ_ENGINE_MIN);
+        # the plan says it, it does not refuse the build
+        for b in qwen4_family.GGUF_BUILDS:
+            w = setup.qwen4_gguf_advise(24.0, 64.0, ctx=65536, build=b)["warnings"]
+            if b.startswith("GSQ-RCO-") and not qwen4_family.GSQ_ENGINE_MIN:
+                self.assertTrue(any("GPU kernels" in x for x in w), (b, w))
+            elif not b.startswith("GSQ-RCO-"):
+                self.assertFalse(any("GPU kernels" in x for x in w), b)
+
     def test_the_catalog_rows_carry_the_quant_sizes_and_the_models_own_context_menu(self):
         with qwen4_switch(False), mock.patch.dict(os.environ, {qwen4_family.SHOW_ENV: "1"}):
             s = M.Strata(HERE.parent)
             sizes = {b: s.own_size("qwen4-35b-a3b", b) for b in qwen4_family.GGUF_BUILDS}
-            self.assertEqual([sizes[b]["label"] for b in qwen4_family.GGUF_BUILDS], [f"{b} (Unsloth GGUF)" for b in qwen4_family.GGUF_BUILDS])
+            self.assertEqual([sizes[b]["label"] for b in qwen4_family.GGUF_BUILDS],
+                             [f"{b} ({'ISTA-DASLab' if b.startswith('GSQ-RCO-') else 'Unsloth'} GGUF)" for b in qwen4_family.GGUF_BUILDS])
             self.assertEqual([sizes[b]["arena_gb"] for b in qwen4_family.GGUF_BUILDS], [round(qwen4_fit.gguf_trunk_bytes(b) / 1e9, 1) for b in qwen4_family.GGUF_BUILDS])
+            self.assertEqual(sizes[qwen4_family.GSQ_BUILD]["download_gb"], 59.1)              # 15.5 GB shard 1 + the 41 GB BF16 table + the picture reader + MTP
             self.assertGreater(sizes["UD-Q4_K_XL"]["download_gb"], sizes["UD-IQ4_XS"]["download_gb"])
             self.assertGreater(sizes["UD-IQ4_XS"]["download_gb"], sizes["UD-IQ3_XXS"]["download_gb"])
             for b in qwen4_family.GGUF_BUILDS:
@@ -845,7 +884,7 @@ class GgufBuild(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             for b in qwen4_family.GGUF_BUILDS[1:]:
                 files = M.expected_files(setup, "qwen4-35b-a3b", b, Path(d), True)
-                self.assertEqual([Path(f["path"]).name for f in files], [qwen4_family.GGUF_QUANTS[b]["shard1"][0], qwen4_family.gguf_files(b)["shard2"][0], qwen4_family.GGUF_FILES["mmproj"][0]])
+                self.assertEqual([Path(f["path"]).name for f in files], [qwen4_family.gguf_files(b)["shard1"][0], qwen4_family.gguf_files(b)["shard2"][0], qwen4_family.GGUF_FILES["mmproj"][0]])
 
     def test_without_the_split_tool_it_stops_in_one_sentence_before_any_download(self):
         with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
@@ -952,7 +991,7 @@ class GgufBuild(unittest.TestCase):
             size = s.own_size("qwen4-35b-a3b", "UD-Q4_K_XL")
             self.assertTrue(size["qwen4"])
             self.assertEqual(size["format"], "gguf")
-            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-6:], ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"])
+            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b")[-10:], ["UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S"])
             row = s.qwen4_fit_row("UD-Q4_K_XL", 64.0, [{"vendor": "nvidia", "vram_gb": 24.0, "arch": "86", "usable": True}])
             self.assertFalse(row["recommended"])
             self.assertEqual(row["mode"], "hybrid")
@@ -991,7 +1030,7 @@ class ConfigAndCatalog(unittest.TestCase):
             size = s.own_size("qwen4-35b-a3b", "Compact")
             self.assertEqual(size["download_gb"], round((11_489_329_152 + 11_520_226_288 + 893_190_144 + 375_226_368) / 1e9, 1))     # model + PLE-Q4 + Vision + MTP
             self.assertTrue(size["qwen4"])
-            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b"), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"])
+            self.assertEqual(s.sizes_of(setup.MODELS, "qwen4-35b-a3b"), ["Compact", "Balanced", "Ultra", "UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S"])
         with qwen4_switch(False), mock.patch.object(M.Strata, "data_dir", return_value=Path(tempfile.gettempdir()) / "no-such-strata-dir"):
             fams = M.Strata(HERE.parent).own_families()
             self.assertNotIn("qwen4-35b-a3b", fams)
