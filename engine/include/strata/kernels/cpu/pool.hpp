@@ -181,6 +181,13 @@ struct NumaSplitPlan {
 /// pool exists or the split is off.
 const NumaSplitPlan& active_numa_split();
 
+struct CpuT1Trace {
+    int64_t pool_begin = 0, first_rows = 0, last_rows = 0, pool_end = 0;
+    int jobs = 0;
+};
+/// The verifier owns this trace for the duration of its synchronous CPU callback.
+void set_cpu_t1_trace(CpuT1Trace* trace);
+
 class ExpertPool {
 public:
     /// `n_workers <= 0` means "every physical core except the first".  Workers are pinned to physical cores
@@ -314,7 +321,7 @@ private:
     /// per_worker: one task per worker, task j on worker j (the static slices), none on the host
     void run_phase(int mode, int n_tasks, bool per_worker = false);
     void prefetch_task(int j);
-    void native_rows(int e, int r0, int r1);
+    void native_rows(int e, int r0, int r1, int id);
     bool static_slices_ = false;
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
@@ -456,10 +463,23 @@ private:
     std::unique_ptr<DepExpert[]> dep_;   // kMaxSplitMulti
     bool dep_on_ = true;                 // STRATA_POOL_DEP, read once in the constructor
     int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the current batch: experts, gate/up tasks per expert, down tasks per expert
-    void dep_task(int i);
+    void dep_task(int i, int id);
+    static constexpr int kT1Experts = 4;
+    bool t1_split_ = false;
+    const NativeFmt* t1_formats_ = nullptr;
+    void t1_static_batch(const NativeFmt& f, int nb);
+    CpuT1Trace* t1_trace_ = nullptr;
+    int64_t t1_diag_calls_ = 0;
+    int64_t t1_begin_rows() const;
+    void t1_end_rows(int id, int64_t start, int rows, bool gate, int64_t dependency = 0);
+    void t1_finish_trace();
     // Diagnostic (STRATA_DIAG_POOL=1, a measuring build only): where the time of run_split_multi_native goes.
     struct alignas(64) DiagW {
         std::atomic<int64_t> busy{0}, wake{0}, tasks{0};
+        struct T1 {
+            int64_t first = 0, last = 0, compute = 0, dependency = 0;
+            int64_t gate_rows = 0, down_rows = 0, idle = 0;
+        } t1, t1_total;
     };
     std::unique_ptr<DiagW[]> dg_w_;          // n_ workers, then the host
     std::atomic<int64_t> dg_pub_ns_{0};      // the current mode-5/6 phase's publish time, read by the workers

@@ -2,12 +2,16 @@
 
 #include "strata/kernels/cpu/native_expert.hpp"
 
+#include <memory>
+
 namespace strata::kernels::cpu {
 
 // AVX2's grouped rows and its singleton dot use different floating-point reductions.
 enum class Lut4Arithmetic { Grouped, Reference, QuantIq3xxs };
 
 bool iq_lut4_enabled();
+using IqLut4Shadow = std::shared_ptr<const IqLut4Block[]>;
+IqLut4Shadow iq_lut4_hold(const NativeFmt& f);
 bool iq_lut4_gu(const NativeFmt& f, const void* const* act, int nt,
                 float* const* out, int r0, int r1, Lut4Arithmetic arithmetic);
 bool iq_lut4_down(const NativeFmt& f, const void* const* act, int nt,
@@ -16,6 +20,7 @@ bool iq_lut4_down(const NativeFmt& f, const void* const* act, int nt,
 struct IqLut4CacheStats {
     size_t bytes, transcodes, hits, misses, evictions;
     double transcode_ms;
+    size_t contended, queued, pending, full, unavailable;
 };
 IqLut4CacheStats iq_lut4_cache_stats();
 void iq_lut4_wait_idle();
