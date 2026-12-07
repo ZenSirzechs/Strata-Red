@@ -84,6 +84,8 @@ struct LoopAdapter {
     int total_lora_hooks = 0;
     std::string mode = "gated_workspace";
     std::string ckpt_path;
+    bool delta_rms_match = false;  ///< looped-qwen4-exp-v1: per-stream RMS-match delta to anchor/x + tanh(gm/gamma/dk)
+    std::vector<uint8_t> mixer_mask; ///< non-empty: 1 per core_step that has a cross-pass mixer (empty = all steps)
     // strata_dual_coda_loop_v1 (the owner's Qwen4-35B-A3B-Loop.safetensors), trainer 03_train_dual_coda_loop.py:
     bool dual_coda = false;        ///< true: mixer = anchor + sigmoid(gate) * up(silu(down(rms(exit - x)))), entry = the anchor,
                                    ///< LoRAs on the block outputs (scale 0.25), coda LoRA delta * (after </think> ? cd_omega[l] : 1)
@@ -93,6 +95,9 @@ struct LoopAdapter {
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
+    bool has_mixer(int core_step) const {
+        return mixer_mask.empty() || (core_step >= 0 && (size_t) core_step < mixer_mask.size() && mixer_mask[(size_t) core_step] != 0);
+    }
 
     /// Lookup pre-folded LoRA for `(pass, physical_layer, target)`. Returns null if absent.
     const LoopLoraPair* lora(int pass, int64_t layer, LoopTarget target) const;
