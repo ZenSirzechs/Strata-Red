@@ -346,7 +346,7 @@ macro(strata_cpu_native_experts)
     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
       # clang-cl: /arch:AVX512 is Skylake-X's set (no VNNI/VBMI); add the features the GNU branch below names per file
-      set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
+      set_source_files_properties(src/kernels/cpu/expert.cpp src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                   "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mavx512vpopcntdq;/clang:-mbmi2")
       set_source_files_properties(src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                   "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi")
