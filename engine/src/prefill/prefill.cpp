@@ -63,6 +63,7 @@
 #include "strata/kernels/cvec.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/core/conversation_snapshot.hpp"
 #endif
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/layer.hpp"
@@ -4576,8 +4577,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(C, n - c0);
+    // STRATA_LOOP_PREFILL_FAST=1 (opt-in): tokens [0, lpf_split) of this read run the loop's core layers ONCE (pass 0 only);
+    // the later passes' K/V and GDN state are carried over from pass 0 at the switch (below, at chunk lpf_split), and the
+    // last STRATA_LOOP_PREFILL_TAIL tokens run the full loop.  0: off (the chunks are exactly as before).
+    int64_t lpf_split = 0;
+#ifdef STRATA_WITH_LOOP
+    {
+        int64_t fast_tail = strata::kernels::loop_prefill_fast_tail();
+        if (fast_tail == 0) fast_tail = 1;   // (the switch happens at a chunk start: at least the last token runs the full loop)
+        const auto& la_s = strata::kernels::loop_adapter();
+        if (fast_tail >= 0 && la_s.loaded() && !loop_bypass_ && la_s.num_passes > 1 && cyc_vis_ == nullptr &&
+            hand_in_ == nullptr && next_ == nullptr && pos0 == 0 && LB <= la_s.core_start &&
+            (LE < 0 || LE >= la_s.core_end) && n > fast_tail && n - fast_tail > 0) {
+            lpf_split = n - fast_tail;
+            std::fprintf(stderr, "strata prefill: STRATA_LOOP_PREFILL_FAST: tokens [0, %lld) run the core once, the last %lld the full loop\n",
+                         (long long) lpf_split, (long long) fast_tail);
+        } else if (fast_tail >= 0) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "strata prefill: STRATA_LOOP_PREFILL_FAST does not apply to this read (needs a loop adapter, a single stage, a start at 0 and more tokens than the tail): full loop\n");
+            }
+        }
+    }
+#endif
+    // the chunk that starts at c0: C tokens, ended at lpf_split when that lies ahead
+    auto chunk_len = [C, n, lpf_split](int64_t c0) { return std::min(C, (lpf_split > 0 && c0 < lpf_split ? lpf_split : n) - c0); };
+    auto ple_gather = [&m, &ss, tokens, prev0, chunk_len](int64_t c0, int buf, std::string& e) -> bool {
+        const int64_t T = chunk_len(c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -4633,7 +4660,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     bool chunk_think_state = loop_cd_in_thinking_;
 #endif
-    for (int64_t c0 = 0; c0 < n; c0 += C) {
+    for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
         // waits for the later stages to read them)
@@ -4650,7 +4677,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          (long long) n, (long long) stage_lb_, (long long) stage_le_, ms);
             std::fflush(stderr);
         }
-        const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        const int64_t T = chunk_len(c0), p0 = pos0 + c0;
         // A fused layout carved with a tail (relayout's `tail`, loan_rules.hpp) holds MMQ's rows for that many tokens of a
         // chunk below the stream floor: a longer one would overrun GU / H / Xq / Hq (an illegal access, or a hang).  The
         // lend sizes the tail from the segment, so this is the clean error for anything that drifts from it.
@@ -4840,13 +4867,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
             }
-            if (c0 + C < n) {
+            if (c0 + T < n) {
                 // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
                 if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1] {
+                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + T, b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
                     return ple_gather(c1, b, ple_next_err);
                 });
@@ -4877,9 +4904,62 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
         }
-        const auto loop_plan =
+        // STRATA_LOOP_PREFILL_FAST: a chunk before the split runs the core's first pass only
+        const bool chunk_fast = lpf_split > 0 && c0 < lpf_split;
+        if (lpf_split > 0 && c0 == lpf_split) {
+            // the switch: the full loop starts here, so every later pass must already hold what pass 0 made for [0, p0)
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = "prefill: STRATA_LOOP_PREFILL_FAST: the device failed before the pass-state carry";
+                return false;
+            }
+            const int64_t I_q = std::max<int64_t>(g.qsa_interval, 1);
+            core::ConversationStateSizes zs;
+            if (!core::conversation_session_sizes(g, ss, zs, err)) return false;
+            const size_t blk = (size_t) strata::kernels::qsa_real_shapes().idx_block;
+            const auto full_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, false);
+            int64_t carried_q = 0, carried_g = 0;
+            for (const strata::kernels::LoopStep& xs : full_plan) {
+                if (xs.pass == 0) continue;
+                if (xs.qsa_slot >= 0) {
+                    const core::QsaState& from = ss.qsa_states[xs.layer / I_q];
+                    const core::QsaState& to = ss.qsa_states[xs.qsa_slot];
+                    if (!core::conversation_kv_copy(from, to, g, p0, true, err)) { err = "prefill: STRATA_LOOP_PREFILL_FAST: " + err; return false; }
+                    // the indexer's running state (the raw tail of the block being filled, its block position) and the
+                    // spare row: what a checkpoint restore sets (conversation_checkpoint_copy)
+                    if (cudaMemcpy(to.idx_tail, from.idx_tail, zs.tail, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                        cudaMemcpy(to.idx_dead, from.idx_dead, zs.dead, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                        cudaMemcpy(to.idx_block_pos, from.idx_block_pos, zs.block_pos, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                        cudaMemcpy(to.idx_pooled + (size_t) (p0 / (int64_t) blk) * (size_t) g.idx_key_dim, from.idx_dead, zs.dead,
+                                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                        err = std::string("prefill: STRATA_LOOP_PREFILL_FAST: the indexer state copy failed: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    ++carried_q;
+                } else if (xs.gdn_slot >= 0) {
+                    const int64_t base_g = xs.layer - xs.layer / I_q;
+                    if (cudaMemcpy(ss.gdn_state + (size_t) (xs.gdn_slot - ss.gdn_ord0) * gdn_floats,
+                                   ss.gdn_state + (size_t) (base_g - ss.gdn_ord0) * gdn_floats, (size_t) gdn_floats * sizeof(float),
+                                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                        err = std::string("prefill: STRATA_LOOP_PREFILL_FAST: the GDN state copy failed: ") + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                    ++carried_g;
+                }
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = "prefill: STRATA_LOOP_PREFILL_FAST: the device failed in the pass-state carry";
+                return false;
+            }
+            std::fprintf(stderr, "strata prefill: STRATA_LOOP_PREFILL_FAST: carried pass 0's state into %lld attention and %lld GDN pass states at token %lld\n",
+                         (long long) carried_q, (long long) carried_g, (long long) p0);
+        }
+        auto loop_plan =
             cyc_vis_ != nullptr ? cyc_vis_->steps
                                 : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, loop_bypass_);
+        if (chunk_fast)   // (the first pass's steps keep their flags: its last core layer already materializes for the next pass)
+            loop_plan.erase(std::remove_if(loop_plan.begin(), loop_plan.end(),
+                                           [](const strata::kernels::LoopStep& xs) { return xs.pass != 0; }),
+                            loop_plan.end());
 #endif
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
@@ -8274,7 +8354,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_HAVE_DFLASH2)
 #ifdef STRATA_WITH_LOOP
                 if (half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0 &&   // DFlash2: this layer's completed output, mean of the streams
-                    strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_))   // (a looped core: its final pass)
+                    strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_ || chunk_fast))   // (a looped core: its final pass)
 #else
                 if (half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
 #endif
