@@ -312,9 +312,12 @@ macro(strata_cpu_native_experts)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
   if(STRATA_CPU_X86)
     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
+                                             src/kernels/cpu/iq_lut4.cpp src/kernels/cpu/iq_lut4_cache.cpp
                                              src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
                                              src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
                                              src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
+    set_property(SOURCE src/kernels/cpu/native_expert.cpp src/kernels/cpu/pool.cpp src/core/expert_source.cpp
+                 APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAVE_CPU_LUT4=1)
   else()
     # the trellis dispatcher alone (the DeepSeek engine's CPU lane and Gyro): tq_cpu.cpp runs its scalar rows when the x86 units are
     # not compiled (the Metal build does the same)
@@ -324,12 +327,19 @@ macro(strata_cpu_native_experts)
   if(MSVC)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp
                                 PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-    set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_lut4.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+      # clang-cl: /arch:AVX512 is Skylake-X's set (no VNNI/VBMI); add the features the GNU branch below names per file
+      set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                  "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mavx512vpopcntdq;/clang:-mbmi2")
+      set_source_files_properties(src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                  "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi")
+    endif()
     # the router lookahead's AVX1 dot (older CPUs; called behind cpu_avx1_ok): no FMA, no 256-bit integer ops
     set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
     # the older CPUs' Q2_0 rows and activation quantizer (q2_avx1.cpp, issue #1699): 128-bit integer lanes,
@@ -340,7 +350,7 @@ macro(strata_cpu_native_experts)
   else()
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma")
-    set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_lut4.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
@@ -399,6 +409,16 @@ macro(strata_cpu_native_experts)
   add_executable(bwg_pool_bench src/kernels/cpu/bwg_pool_bench.cpp)
   target_link_libraries(bwg_pool_bench PRIVATE strata_kernels_cpu)
   if(STRATA_BUILD_TESTS)
+    add_executable(iq_lut4_pool_parity src/kernels/cpu/iq_lut4_pool_parity.cpp)
+    target_link_libraries(iq_lut4_pool_parity PRIVATE strata_kernels_cpu)
+    add_test(NAME iq_lut4_pool_parity_off COMMAND ${CMAKE_COMMAND} -E env --unset=STRATA_CPU_LUT4
+             STRATA_FORCE_AVX2=1 $<TARGET_FILE:iq_lut4_pool_parity> off)
+    add_test(NAME iq_lut4_pool_parity_on COMMAND ${CMAKE_COMMAND} -E env STRATA_CPU_LUT4=1 STRATA_CPU_LUT4_MIB=1
+             STRATA_FORCE_AVX2=1 $<TARGET_FILE:iq_lut4_pool_parity> on)
+    add_test(NAME iq_lut4_pool_parity_mt1 COMMAND ${CMAKE_COMMAND} -E env STRATA_CPU_LUT4=1 STRATA_CPU_LUT4_MIB=1
+             STRATA_FORCE_AVX2=1 STRATA_IQ_MT_MIN=1 STRATA_POOL_DEP=0 $<TARGET_FILE:iq_lut4_pool_parity> on)
+    set_tests_properties(iq_lut4_pool_parity_off iq_lut4_pool_parity_on iq_lut4_pool_parity_mt1
+                         PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
     # a token's native expert rows are the same bits at every number of tokens that share its expert (window-invariant arithmetic)
     add_executable(native_arithmetic_parity src/kernels/cpu/native_arithmetic_parity.cpp)
     target_link_libraries(native_arithmetic_parity PRIVATE strata_kernels_cpu)

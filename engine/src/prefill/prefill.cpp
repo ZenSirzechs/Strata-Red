@@ -6690,7 +6690,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (m.cpu_ev[0] == nullptr) { cudaEventCreate(&m.cpu_ev[0]); cudaEventCreate(&m.cpu_ev[1]); }
                                 cudaEventRecord(m.cpu_ev[0], m.cs);
                             }
-                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, cpu_x_async, this]() -> bool {
+                            const auto lut4 = m.src->lut4_key(l, 0);
+                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, cpu_x_async, lut4, this]() -> bool {
                                 const auto t0 = std::chrono::steady_clock::now();
                                 constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
                                 // a Q2_0 layer (gate/up on the pool's Q2_0 kernels): ActQ activations, as decode's
@@ -6749,12 +6750,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     }
                                 }
                                 m.cpu_jobs.clear();
+                                const bool use_lut4 = lut4.source != 0 && (kernels::cpu::iq_lut4_supported(cf.gu_type) ||
+                                                                         kernels::cpu::iq_lut4_supported(cf.d_type));
+                                std::vector<kernels::cpu::NativeFmt> job_formats(use_lut4 ? size_t(m.g->n_expert) : 0);
                                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                                     if (!on_cpu[(size_t) e]) continue;
+                                    if (use_lut4) {
+                                        job_formats[(size_t) e] = cf;
+                                        job_formats[(size_t) e].lut4 = {lut4.source, lut4.layer, e};
+                                    }
                                     // an expert of more than MAXT tokens (STRATA_PREFILL_CPU_SHARE_NT): jobs of MAXT tokens that share its blob; each token's row is the same bits whatever its job
                                     for (int r0j = 0; r0j < m.cnt[(size_t) e]; r0j += strata::kernels::cpu::MAXT) {
                                         strata::kernels::cpu::ExpertJobMulti j;
                                         j.blob = cpu_blob[(size_t) e];
+                                        if (use_lut4) j.fmt = &job_formats[(size_t) e];
                                         j.nt = std::min<int>(strata::kernels::cpu::MAXT, m.cnt[(size_t) e] - r0j);
                                         for (int r = 0; r < j.nt; ++r) {
                                             const int64_t p = (int64_t) m.off[(size_t) e] + r0j + r;

@@ -1688,6 +1688,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
 }
 
 void FileExpertSource::close() {
+    stop_lut4();
     prefetch_end();
     ram_stop();
     io_stop();
@@ -1955,6 +1956,13 @@ bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* d
     if (b == nullptr) return false;
     std::memcpy(dst, b, (size_t) layer_blob_bytes_[(size_t) layer]);
     return true;
+}
+
+const uint8_t* FileExpertSource::lut4_original(int64_t layer, int64_t expert, std::vector<uint8_t>& scratch) const {
+    // Ignore the rotating RAM slots and transient staging buffers. The original file spans
+    // stay available until close(), which drains the LUT4 reader before releasing them.
+    scratch.resize(size_t(layer_blob_bytes_[size_t(layer)]));
+    return copy_from_files(layer, expert, scratch.data()) ? scratch.data() : nullptr;
 }
 
 // NAN879-LAB diagnostic (see expert_source.hpp).  Plain buffered reads of the very byte ranges
@@ -5522,6 +5530,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) strata::kernels::kWindowMaxT);
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
+    const auto lut4_layer = d.src->lut4_key(d.layers, 0);
+    const bool use_lut4 = lut4_layer.source != 0 && native &&
+        (iq_lut4_supported(lay.fmt[(size_t) d.layers].gu_type) || iq_lut4_supported(lay.fmt[(size_t) d.layers].d_type));
     if (native && d.nact_multi.size() < (size_t) strata::kernels::kWindowMaxT * kNativeActBytes)
         d.nact_multi.resize((size_t) strata::kernels::kWindowMaxT * kNativeActBytes);
     if (d.job_of.size() != (size_t) d.n_expert) d.job_of.assign((size_t) d.n_expert, (int16_t) -1);
@@ -5935,14 +5946,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 nj.blob = b;
                 nj.nt = 0;
                 nj.fmt = nullptr;
-                if (zc) {   // 149-cold mode 3: the gate rows are the blob; up and down at their distance in the mapping
+                if (zc || use_lut4) {
                     if (d.zc_fmt.size() < d.jobs_multi.size()) d.zc_fmt.resize(d.jobs_multi.size());
                     strata::kernels::cpu::NativeFmt& f = d.zc_fmt[(size_t) jo];
                     f = lay.fmt[(size_t) d.layers];
-                    f.up_off = (size_t) ((uintptr_t) zp[1] - (uintptr_t) zp[0]);     // modular: the tensors' order
-                    f.down_off = (size_t) ((uintptr_t) zp[2] - (uintptr_t) zp[0]);   // in the file does not matter
+                    if (use_lut4) f.lut4 = {lut4_layer.source, lut4_layer.layer, e};
                     nj.fmt = &f;
-                    ++d.cold_zc;
+                    if (zc) {   // 149-cold: up and down offsets are modular address differences.
+                        f.up_off = (size_t) ((uintptr_t) zp[1] - (uintptr_t) zp[0]);
+                        f.down_off = (size_t) ((uintptr_t) zp[2] - (uintptr_t) zp[0]);
+                        ++d.cold_zc;
+                    }
                 }
             }
             if (d.jobs_multi[(size_t) jo].nt == MAXT) {
@@ -6285,6 +6299,9 @@ std::string expert_gguf_file(const std::string& gguf, const strata::kernels::cpu
 
 void ExpertSource::record_inputs(const std::string& pack_experts, const std::string& gguf,
                                  const strata::kernels::cpu::ExpertLayout& lay, bool from_gguf) {
+#if defined(STRATA_HAVE_CPU_LUT4)
+    lut4_source_ = lay.native ? strata::kernels::cpu::iq_lut4_new_source() : 0;
+#endif
     static const char* roles[3] = {"gate", "up", "down"};
     inputs_.clear();
     if (!from_gguf) { inputs_.push_back({"pack experts.bin", pack_experts}); return; }
@@ -6292,6 +6309,46 @@ void ExpertSource::record_inputs(const std::string& pack_experts, const std::str
     for (int64_t l = 0; l < lay.n_layers; ++l)
         for (int r = 0; r < 3; ++r)
             inputs_.push_back({"expert blk." + std::to_string(l) + ".ffn_" + roles[r], expert_gguf_file(gguf, lay, l, r)});
+}
+
+void ExpertSource::warm_lut4(const std::vector<std::pair<int32_t, int32_t>>& profile,
+                             const std::function<bool(int64_t, int64_t)>& on_cpu) {
+#if defined(STRATA_HAVE_CPU_LUT4)
+    if (lut4_source_ == 0) return;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    try {
+        std::vector<std::pair<int32_t, int32_t>> ranked_cpu;
+        std::vector<uint8_t> seen(size_t(lay.n_layers) * size_t(lay.n_expert));
+        auto add = [&](int32_t layer, int32_t expert) {
+            if (layer < 0 || layer >= lay.n_layers || expert < 0 || expert >= lay.n_expert) return;
+            const auto& f = lay.fmt[size_t(layer)];
+            if (!strata::kernels::cpu::iq_lut4_supported(f.gu_type) && !strata::kernels::cpu::iq_lut4_supported(f.d_type)) return;
+            auto& visited = seen[size_t(layer) * size_t(lay.n_expert) + size_t(expert)];
+            if (visited || !on_cpu(layer, expert)) return;
+            visited = 1;
+            ranked_cpu.emplace_back(layer, expert);
+        };
+        for (const auto& [layer, expert] : profile) add(layer, expert);
+        for (int32_t layer = 0; layer < lay.n_layers; ++layer)
+            for (int32_t expert = 0; expert < lay.n_expert; ++expert) add(layer, expert);
+        strata::kernels::cpu::iq_lut4_start_source(lut4_source_, lay.n_expert, lay.fmt, ranked_cpu,
+            [this](int64_t layer, int64_t expert, std::vector<uint8_t>& scratch) {
+                return lut4_original(layer, expert, scratch);
+            });
+    } catch (const std::bad_alloc&) {
+        // A failed optional warmup leaves CPU expert execution available.
+    }
+#else
+    (void) profile;
+    (void) on_cpu;
+#endif
+}
+
+void ExpertSource::stop_lut4() {
+#if defined(STRATA_HAVE_CPU_LUT4)
+    strata::kernels::cpu::iq_lut4_stop_source(lut4_source_);
+#endif
+    lut4_source_ = 0;
 }
 
 bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::ExpertLayout& lay, std::string& err) {
@@ -7029,6 +7086,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 }
 
 void ArenaExpertSource::close() {
+    stop_lut4();
 #if !defined(_WIN32)
     if (map_ != nullptr) munmap(map_, (size_t) map_bytes_);
 #endif

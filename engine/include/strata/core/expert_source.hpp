@@ -265,6 +265,12 @@ public:
     /// - the pack's experts.bin, or every GGUF tensor native_experts.txt named, per layer and role
     /// ("expert blk.L.ffn_up").  Filled by open(); empty before.
     const std::vector<std::pair<std::string, std::string>>& model_inputs() const { return inputs_; }
+    strata::kernels::cpu::IqLut4Key lut4_key(int64_t layer, int64_t expert) const {
+        return {lut4_source_, layer, expert};
+    }
+    /// Called once the initial GPU placement is known. The profile is hottest first.
+    void warm_lut4(const std::vector<std::pair<int32_t, int32_t>>& profile,
+                   const std::function<bool(int64_t, int64_t)>& on_cpu);
     /// The blob's bytes into `dst` (blob_bytes(layer) of them).  Safe from several threads for a source whose
     /// `transient` can be true.
     virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
@@ -320,7 +326,10 @@ protected:
     /// What model_inputs() returns; set by a source's open().
     void record_inputs(const std::string& pack_experts, const std::string& gguf,
                        const strata::kernels::cpu::ExpertLayout& lay, bool from_gguf);
+    void stop_lut4();
+    virtual const uint8_t* lut4_original(int64_t, int64_t, std::vector<uint8_t>&) const { return nullptr; }
     std::vector<std::pair<std::string, std::string>> inputs_;
+    uint64_t lut4_source_ = 0;
 };
 
 /// CS-T, routing-aware prefetch of the file tier: when the CPU pool starts layer `l`, a worker thread applies layer
@@ -661,7 +670,7 @@ struct ExpertDispatch {
     /// 3 = 1 + zero-copy: an expert the page cache holds whole (the GGUF in place, Linux mincore) is computed from the
     /// mapping instead of a stage buffer; 4 = zero-copy with the reads as in mode 0.  Same bytes, same bits.
     int cold_mode = 0;
-    std::vector<strata::kernels::cpu::NativeFmt> zc_fmt;   ///< mode 3: the per-job layouts of the zero-copy experts
+    std::vector<strata::kernels::cpu::NativeFmt> zc_fmt;   ///< per-job layouts for zero-copy experts or LUT4 keys
     int64_t cold_zc = 0;                                    ///< mode 3: experts computed from the mapping directly
     int64_t cold_layers = 0, cold_pending = 0, cold_ready = 0, cold_batches = 0;
     double ms_cold_r = 0, ms_cold_cr = 0, ms_cold_cc = 0, ms_cold_wait = 0, ms_cold_hide = 0;
@@ -1063,6 +1072,7 @@ private:
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
+    const uint8_t* lut4_original(int64_t layer, int64_t expert, std::vector<uint8_t>& scratch) const override;
     bool open_gguf(std::string& err);
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
     bool claim_stage(int64_t key, size_t& v, bool& fill, bool ahead = false);
@@ -1421,6 +1431,9 @@ public:
     double load_copy_seconds() const { return load_copy_s_; }
 
 private:
+    const uint8_t* lut4_original(int64_t layer, int64_t expert, std::vector<uint8_t>&) const override {
+        return blob_at(layer, expert);
+    }
     void* arena_ = nullptr;          ///< the PinnedArena, owned
     void* map_ = nullptr;            ///< STRATA_ARENA_MMAP: the arena file, mapped read-only (not the PinnedArena)
     uint64_t map_bytes_ = 0;

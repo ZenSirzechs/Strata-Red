@@ -12945,6 +12945,17 @@ int main(int argc, char** argv) {
                                  "reads stay serialized (--ple-io direct, the default, keeps no mapping)\n",
                          o.ple_io.c_str(), o.ple_gguf.c_str());
     }
+    if (!o.no_pool && srcp != nullptr && srcp->lut4_key(0, 0).source != 0) {
+        srcp->warm_lut4(profile_all.empty() ? profile : profile_all, [&](int64_t layer, int64_t expert) {
+            const int stage = multi_gpu ? stage_of(layer) : 0;
+            const auto& cache = stage > 0 ? stages[size_t(stage) - 1]->cache : xcache;
+            const int32_t slot = host_res.empty() ? cache.slot_of(layer, expert) : host_res[size_t(layer * g.n_expert + expert)];
+            if (slot >= 0 || (peer.valid() && peer.has(layer, expert))) return false;
+            for (int r = 0; r < drive.d.remote_count; ++r)
+                if (drive.d.remote[r]->holds(layer, int32_t(expert))) return false;
+            return true;
+        });
+    }
     // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
     // an explicit STRATA_PREFILL_CPU_SHARE (other than 0) is armed anyway, with a warning when memory is short.
     auto share_default_ok = [&]() -> bool {
