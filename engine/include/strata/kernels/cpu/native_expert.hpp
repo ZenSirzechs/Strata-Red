@@ -42,6 +42,7 @@ struct IqLut4Key {
     int64_t layer = 0, expert = 0;
 };
 inline bool iq_lut4_supported(int type) { return type == 18 || type == 21; }
+struct IqLut4Block;
 #if defined(STRATA_HAVE_CPU_LUT4)
 uint64_t iq_lut4_new_source();
 #endif
@@ -68,6 +69,7 @@ struct NativeFmt {
     const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
     const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
     IqLut4Key lut4;                     ///< set only on per-job copies, since even the same buffer can hold different experts
+    const IqLut4Block* lut4_shadow = nullptr; ///< a pool batch can pin the shadow across all of this job's row slices
 };
 constexpr int kNvfp4Type = 40;
 constexpr size_t kNvfp4Tail = 16;

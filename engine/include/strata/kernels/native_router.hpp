@@ -26,7 +26,7 @@ void native_router_topk_logits(const float* logits, int32_t* ids, float* weights
 // CUDA 256x8 single-token router with mapped-ring publication. The activation rows are float4-aligned.
 void native_router_topk_publish(const float* logits, int32_t* ids, float* weights, const int32_t* res,
                                 const float* x, int width, float* mapped_x, int32_t* mapped_ids,
-                                uint32_t* seq, uint32_t ring, void* stream);
+                                uint32_t* seq, uint32_t ring, void* stream, unsigned long long* publish_ns = nullptr);
 #endif
 /// STRATA_ROUTE_RESIDENT: swap non-resident tail-rank experts for resident ones within `margin` logits (see the .cu).
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.

@@ -151,6 +151,9 @@ namespace {
 
 constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
+static int64_t t1_host_ns(Clock::time_point t = Clock::now()) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+}
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
 inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
@@ -879,6 +882,17 @@ void Verifier::diag(std::FILE* f) const {
 
 
 Verifier::~Verifier() {
+    if (t1_totals_.work_layers > 0) {
+        const auto& t = t1_totals_;
+        const double us = 1e-3 / t.work_layers;
+        std::fprintf(stderr, "strata cpu t1 trace: layers=%lld cpu_layers=%lld experts=%lld clock_error_us=%.3f"
+                             " publish_seen_us=%.3f seen_pool_us=%.3f pool_first_us=%.3f rows_span_us=%.3f rows_return_us=%.3f"
+                             " callback_tail_us=%.3f writeback_us=%.3f fence_us=%.3f visible_us=%.3f gpu_wait_us=%.3f gpu_wait_all_us=%.3f\n",
+                     (long long) t.layers, (long long) t.work_layers, (long long) t.jobs, t1_clock_error_ * 1e-3,
+                     t.publish_observe * us, t.observe_pool * us, t.pool_first * us, t.rows * us, t.rows_return * us,
+                     t.callback_tail * us, t.writeback * us, t.fence * us, t.visibility * us, t.gpu_wait * us,
+                     t.gpu_wait_all * (1e-3 / t.layers));
+    }
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
     metal_ = nullptr;
@@ -978,6 +992,7 @@ Verifier::~Verifier() {
 #endif
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+    if (h_t1_) cudaFreeHost(h_t1_);
 }
 
 void Verifier::set_peer(PeerExperts* peer, int parity) {
@@ -1245,6 +1260,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
 #endif
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+    if (const char* v = std::getenv("STRATA_CPU_T1_TRACE"); v && std::strcmp(v, "1") == 0) {
+        size_t count = (size_t) g.n_layers;
+#ifdef STRATA_WITH_LOOP
+        count = (std::max)(count, strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_).size());
+#endif
+        if (!mapped(count * 3 * sizeof(*h_t1_), (void**) &h_t1_, (void**) &m_t1_)) {
+            err = "verify: mapped T=1 trace allocation failed";
+            return false;
+        }
+        t1_layers_.resize(count);
+    }
+#endif
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
@@ -1571,6 +1599,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
+    if (h_t1_) calibrate_t1_clock();
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
@@ -3496,7 +3525,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const uint32_t ring = (uint32_t) (l - lb_ + 1);
 #endif
                         native_router_topk_publish(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, res, xm, (int) N,
-                                                   m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring, cs);
+                                                   m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring, cs,
+                                                   m_t1_ && ring <= t1_layers_.size() ? m_t1_ + 3 * (ring - 1) : nullptr);
                         published = true;
                     }
 #endif
@@ -3854,7 +3884,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaEventRecord(ev_join_, sh_cs_);
             }
             if (hybrid_fast) {
-                wait_flag_ge(m_flag_, ring, cs);
+                if (m_t1_ && ring <= t1_layers_.size())
+                    wait_flag_ge_stamped(m_flag_, ring, m_t1_ + 3 * (ring - 1) + 1, m_t1_ + 3 * (ring - 1) + 2, cs);
+                else wait_flag_ge(m_flag_, ring, cs);
             } else if (device_plan_ && !peer_autonomous_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
@@ -4782,6 +4814,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    if (h_t1_ && T == 1) std::memset(h_t1_, 0, t1_layers_.size() * 3 * sizeof(*h_t1_));
     // the overlapped split: the next stage's graph is launched after this, and must see THIS window's raise
     if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0;
     if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0;
@@ -4793,6 +4826,60 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     last_pos0_ = pos0;
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     staged_ = true;
+}
+
+void Verifier::calibrate_t1_clock() {
+    volatile auto* gpu = h_t1_;
+    volatile auto* flag = h_flag_;
+    // GPU stamp -> observed by host bounds host-minus-GPU from above. Host flag ->
+    // observed by GPU bounds it from below. Keep the tightest complete round trip.
+    for (int i = 0; i < 32; ++i) {
+        *flag = 0;
+        gpu[0] = gpu[1] = 0;
+        strata_store_fence();
+        strata::kernels::wait_flag_ge_stamped(m_flag_, 1, m_t1_, m_t1_ + 1, cs_);
+        const auto deadline = Clock::now() + std::chrono::milliseconds(20);
+        while (gpu[0] == 0 && Clock::now() < deadline) strata_cpu_pause();
+        const auto observed = t1_host_ns();
+        const auto start = int64_t(gpu[0]);
+        const auto sent = t1_host_ns();
+        *flag = 1;
+        strata_store_fence();
+        if (cudaStreamSynchronize(cs_) != cudaSuccess || start == 0 || gpu[1] == 0) continue;
+        const int64_t lower = sent - int64_t(gpu[1]), upper = observed - start;
+        const auto width = upper - lower;
+        if (width >= 0 && (t1_clock_error_ < 0 || width / 2 < t1_clock_error_)) {
+            t1_gpu_offset_ = lower + width / 2;
+            t1_clock_error_ = width / 2;
+        }
+    }
+    *flag = 0;
+}
+
+void Verifier::collect_t1(int64_t steps) {
+    auto& total = t1_totals_;
+    for (int64_t i = 0; i < steps && (size_t) i < t1_layers_.size(); ++i) {
+        const auto* gpu = h_t1_ + 3 * i;
+        if (!gpu[0] || !gpu[1] || gpu[2] < gpu[1]) continue;
+        ++total.layers;
+        total.gpu_wait_all += int64_t(gpu[2] - gpu[1]);
+        const auto& r = t1_layers_[(size_t) i];
+        if (!r.pool.first_rows || !r.flag) continue;
+        ++total.work_layers;
+        total.jobs += r.pool.jobs;
+        if (t1_clock_error_ >= 0) {
+            total.publish_observe += r.observed - (int64_t(gpu[0]) + t1_gpu_offset_);
+            total.visibility += int64_t(gpu[2]) + t1_gpu_offset_ - r.flag;
+        }
+        total.observe_pool += r.pool.pool_begin - r.observed;
+        total.pool_first += r.pool.first_rows - r.pool.pool_begin;
+        total.rows += r.pool.last_rows - r.pool.first_rows;
+        total.rows_return += r.pool.pool_end - r.pool.last_rows;
+        total.callback_tail += r.callback_done - r.pool.pool_end;
+        total.writeback += r.flag - r.callback_done;
+        total.fence += r.fence;
+        total.gpu_wait += int64_t(gpu[2] - gpu[1]);
+    }
 }
 
 void Verifier::collect_profile() {
@@ -5380,6 +5467,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         strata_load_fence();   // the layer rang: the GPU's activations are read after it (a no-op on x86)
         const Clock::time_point b = Clock::now();
+        T1Layer* const t1 = T == 1 && h_t1_ && (size_t) k < t1_layers_.size() && h_t1_[3 * k] ? &t1_layers_[(size_t) k] : nullptr;
+        if (t1) {
+            *t1 = {};
+            t1->observed = t1_host_ns(b);
+        }
         if (probe_this && k == 0)
             std::fprintf(stderr, "strata tdr-probe: window %d T=%d: the first doorbell (layer %lld) seen %.2f ms after the launch began\n", probe_idx, T,
                          (long long) l, ms_since(probe_t0));
@@ -5396,16 +5488,23 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
         if (remote_opt_) remote_opt_->begin(h_w_ + (size_t) tb * ss.k, tb, n);
+        if (t1) strata::kernels::cpu::set_cpu_t1_trace(&t1->pool);
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
         if (remote_opt_) remote_opt_->end();
+        if (t1) {
+            t1->callback_done = t1_host_ns();
+            strata::kernels::cpu::set_cpu_t1_trace(nullptr);
+        }
         VDBG("layer %lld served\n", (long long) l);
         if (g_trace) trace_ev(*(volatile uint32_t*) h_flagA_ == want ? "SERVED" : "SERVED-NO-PLAN-YET", k, l,
                               (int64_t) ms_since(b));   // aux: ms the CPU experts took
         progress_tick();
+        const auto fence_start = t1 ? t1_host_ns() : 0;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
+        if (t1) t1->fence = t1_host_ns() - fence_start;
         if (h_bal_ != nullptr) {   // set_pcie_balance: the step's plan, its CPU and its PCIe experts
             const size_t bi = (size_t) ((k / G) * 2 + grp);
             bal_ok_[bi] = *(volatile uint32_t*) h_flagA_ == want;
@@ -5437,6 +5536,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!(test_stall && k + 1 == steps)) {
             if (!sink_.peer_signals_flag) *flag = want;
         }
+        if (t1) t1->flag = t1_host_ns();
         if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
@@ -5497,6 +5597,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
         copy_used_ = false;
     }
+    if (T == 1 && h_t1_) collect_t1(steps);
     if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, G);
     if (prof_on_ && G == 1) collect_profile();   // the window's GPU stage stamps
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's

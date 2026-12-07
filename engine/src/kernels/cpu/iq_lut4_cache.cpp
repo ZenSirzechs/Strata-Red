@@ -111,7 +111,8 @@ public:
     IqLut4CacheStats stats() {
         std::lock_guard<std::mutex> lock(mutex_);
         auto result = stats_;
-        result.misses = misses_.load(std::memory_order_relaxed);
+        result.contended = contended_.load(std::memory_order_relaxed);
+        result.misses += result.contended;
         return result;
     }
 
@@ -132,7 +133,7 @@ private:
     std::list<Entry> lru_;
     std::unordered_map<IqLut4Key, std::list<Entry>::iterator, KeyHash, KeyEqual> entries_;
     IqLut4CacheStats stats_{};
-    std::atomic<size_t> misses_{0};
+    std::atomic<size_t> contended_{0};
 };
 
 Cache::~Cache() {
@@ -144,8 +145,10 @@ Cache::~Cache() {
     if (worker_.joinable()) worker_.join();
     if (budget() != 0) {
         const auto s = stats();
-        std::fprintf(stderr, "strata cpu LUT4 stats: hits=%zu misses=%zu transcodes=%zu transcode_ms=%.3f bytes_held=%zu evictions=%zu\n",
-                     s.hits, s.misses, s.transcodes, s.transcode_ms, s.bytes, s.evictions);
+        std::fprintf(stderr, "strata cpu LUT4 stats: hits=%zu misses=%zu transcodes=%zu transcode_ms=%.3f bytes_held=%zu evictions=%zu"
+                     " contended=%zu queued=%zu pending=%zu full=%zu unavailable=%zu\n",
+                     s.hits, s.misses, s.transcodes, s.transcode_ms, s.bytes, s.evictions,
+                     s.contended, s.queued, s.pending, s.full, s.unavailable);
     }
 }
 
@@ -172,7 +175,7 @@ Shadow Cache::get(const IqLut4Key& key) {
     // admission neither allocates nor copies expert bytes here.
     std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
     if (!lock.owns_lock()) {
-        misses_.fetch_add(1, std::memory_order_relaxed);
+        contended_.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
     const auto hit = entries_.find(key);
@@ -181,15 +184,30 @@ Shadow Cache::get(const IqLut4Key& key) {
         ++stats_.hits;
         return hit->second->shadow;
     }
-    misses_.fetch_add(1, std::memory_order_relaxed);
+    ++stats_.misses;
     const auto found = sources_.find(key.source);
-    if (found == sources_.end() || found->second.closing || demand_count_ == demand_.size()) return {};
+    if (found == sources_.end() || found->second.closing) {
+        ++stats_.unavailable;
+        return {};
+    }
     auto& source = found->second;
     if (key.layer < 0 || size_t(key.layer) >= source.bytes.size() || key.expert < 0 || key.expert >= source.n_expert ||
-        source.bytes[size_t(key.layer)] == 0 || source.queued(key)) return {};
+        source.bytes[size_t(key.layer)] == 0) {
+        ++stats_.unavailable;
+        return {};
+    }
+    if (source.queued(key)) {
+        ++stats_.pending;
+        return {};
+    }
+    if (demand_count_ == demand_.size()) {
+        ++stats_.full;
+        return {};
+    }
     source.queued(key) = 1;
     demand_[(demand_head_ + demand_count_) % demand_.size()] = key;
     ++demand_count_;
+    ++stats_.queued;
     lock.unlock();
     ready_.notify_one();
     return {};
@@ -370,12 +388,18 @@ void iq_lut4_stop_source(uint64_t id) {
     if (id != 0 && iq_lut4_enabled()) cache().stop_source(id);
 }
 
+IqLut4Shadow iq_lut4_hold(const NativeFmt& f) {
+    if (f.lut4.source == 0 || !iq_lut4_enabled()) return {};
+    return cache().get(f.lut4);
+}
+
 bool iq_lut4_gu(const NativeFmt& f, const void* const* act, int nt,
                 float* const* out, int r0, int r1, Lut4Arithmetic arithmetic) {
     if (f.lut4.source == 0 || !iq_lut4_supported(f.gu_type) || !iq_lut4_enabled()) return false;
-    const auto shadow = cache().get(f.lut4);
-    if (!shadow) return false;
-    iq_lut4_rows(f.gu_type, shadow.get(), shadow.get() + gu_blocks(f), int(f.n_embd / 256),
+    const auto shadow = f.lut4_shadow ? IqLut4Shadow{} : iq_lut4_hold(f);
+    const auto* rows = f.lut4_shadow ? f.lut4_shadow : shadow.get();
+    if (!rows) return false;
+    iq_lut4_rows(f.gu_type, rows, rows + gu_blocks(f), int(f.n_embd / 256),
                  act, nt, out, r0, r1, arithmetic);
     return true;
 }
@@ -383,10 +407,11 @@ bool iq_lut4_gu(const NativeFmt& f, const void* const* act, int nt,
 bool iq_lut4_down(const NativeFmt& f, const void* const* act, int nt,
                   float* const* out, int r0, int r1, Lut4Arithmetic arithmetic) {
     if (f.lut4.source == 0 || !iq_lut4_supported(f.d_type) || !iq_lut4_enabled()) return false;
-    const auto shadow = cache().get(f.lut4);
-    if (!shadow) return false;
+    const auto shadow = f.lut4_shadow ? IqLut4Shadow{} : iq_lut4_hold(f);
+    const auto* rows = f.lut4_shadow ? f.lut4_shadow : shadow.get();
+    if (!rows) return false;
     const size_t offset = iq_lut4_supported(f.gu_type) ? size_t(2 * gu_blocks(f)) : 0;
-    iq_lut4_rows(f.d_type, shadow.get() + offset, nullptr, int(f.n_ff / 256), act, nt, out, r0, r1, arithmetic);
+    iq_lut4_rows(f.d_type, rows + offset, nullptr, int(f.n_ff / 256), act, nt, out, r0, r1, arithmetic);
     return true;
 }
 

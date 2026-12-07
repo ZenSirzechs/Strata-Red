@@ -262,10 +262,11 @@ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __r
     route_logits_row<NE, K>(logits + (size_t) tk * NE, ids + (size_t) tk * K, weights + (size_t) tk * K, threadIdx.x);
 }
 #if !defined(__HIPCC__)
+template <bool Stamp>
 __global__ void route_topk_publish(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                                    const int32_t* __restrict__ res, const float4* __restrict__ x, int n4,
                                    float4* __restrict__ mapped_x, int32_t* __restrict__ mapped_ids,
-                                   uint32_t* seq, uint32_t ring) {
+                                   uint32_t* seq, uint32_t ring, unsigned long long* publish_ns) {
     __shared__ int32_t top[8];
     const int tid = threadIdx.x;
     if (tid < 32) route_logits_row<256, 8>(logits, top, weights, tid);
@@ -283,7 +284,15 @@ __global__ void route_topk_publish(const float* __restrict__ logits, int32_t* __
     }
     if (publish_x || tid < 8) __threadfence_system();
     __syncthreads();
-    if (tid == 0) *static_cast<volatile uint32_t*>(seq) = ring;
+    if (tid == 0) {
+        if constexpr (Stamp) {
+            unsigned long long t;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+            *static_cast<volatile unsigned long long*>(publish_ns) = t;
+            __threadfence_system();
+        }
+        *static_cast<volatile uint32_t*>(seq) = ring;
+    }
 }
 #endif
 #endif
@@ -344,10 +353,14 @@ void native_router_topk_logits(const float* logits, int32_t* ids, float* weights
 #if !defined(__HIPCC__)
 void native_router_topk_publish(const float* logits, int32_t* ids, float* weights, const int32_t* res,
                                 const float* x, int width, float* mapped_x, int32_t* mapped_ids,
-                                uint32_t* seq, uint32_t ring, void* stream) {
-    route_topk_publish<<<1, 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, res, reinterpret_cast<const float4*>(x), width / 4,
-        reinterpret_cast<float4*>(mapped_x), mapped_ids, seq, ring);
+                                uint32_t* seq, uint32_t ring, void* stream, unsigned long long* publish_ns) {
+    const auto cs = static_cast<cudaStream_t>(stream);
+    const auto* x4 = reinterpret_cast<const float4*>(x);
+    auto* mapped_x4 = reinterpret_cast<float4*>(mapped_x);
+    if (publish_ns)
+        route_topk_publish<true><<<1, 128, 0, cs>>>(logits, ids, weights, res, x4, width / 4, mapped_x4, mapped_ids, seq, ring, publish_ns);
+    else
+        route_topk_publish<false><<<1, 128, 0, cs>>>(logits, ids, weights, res, x4, width / 4, mapped_x4, mapped_ids, seq, ring, nullptr);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

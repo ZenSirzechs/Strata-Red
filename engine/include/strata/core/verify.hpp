@@ -879,6 +879,21 @@ private:
     // part starts and as it waits for the CPU rows (4 words a step); the pool's ms, its experts, the PCIe ones, and
     // whether the step had a plan
     unsigned long long* h_bal_ = nullptr; unsigned long long* m_bal_ = nullptr;
+    // STRATA_CPU_T1_TRACE: matched GPU and host stamps for the fused T=1 hybrid route.
+    unsigned long long* h_t1_ = nullptr; unsigned long long* m_t1_ = nullptr;
+    struct T1Layer {
+        strata::kernels::cpu::CpuT1Trace pool;
+        int64_t observed = 0, callback_done = 0, flag = 0, fence = 0;
+    };
+    std::vector<T1Layer> t1_layers_;
+    int64_t t1_gpu_offset_ = 0, t1_clock_error_ = -1;
+    struct T1Totals {
+        int64_t layers = 0, work_layers = 0, jobs = 0, publish_observe = 0, observe_pool = 0, pool_first = 0;
+        int64_t rows = 0, rows_return = 0, callback_tail = 0, writeback = 0, fence = 0;
+        int64_t gpu_wait = 0, gpu_wait_all = 0, visibility = 0;
+    } t1_totals_;
+    void calibrate_t1_clock();
+    void collect_t1(int64_t steps);
     std::vector<double> bal_p_;
     std::vector<int32_t> bal_nc_, bal_np_;
     std::vector<char> bal_ok_;

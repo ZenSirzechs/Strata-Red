@@ -785,6 +785,7 @@ int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+thread_local CpuT1Trace* t1_trace = nullptr;
 // STRATA_DIAG_POOL=1: time the parts of run_split_multi_native (measuring build only)
 bool diag_pool_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_DIAG_POOL"); return v != nullptr && v[0] == '1'; }();
@@ -797,6 +798,7 @@ const ExpertPool* g_numa_owner = nullptr;
 }  // namespace
 
 const NumaSplitPlan& active_numa_split() { return g_numa_plan; }
+void set_cpu_t1_trace(CpuT1Trace* trace) { t1_trace = trace; }
 
 void ExpertPool::diag(std::FILE* f) const {
     const uint64_t h = head_.load();
@@ -875,6 +877,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
+    if (const char* e = std::getenv("STRATA_CPU_T1_SPLIT")) t1_split_ = std::strcmp(e, "1") == 0;
     // STRATA_NUMA_SPLIT, read here for the worker count (the split itself is decided below, once the count is known).
     // 0.2.2: with 2 or more NUMA nodes and neither variable set the split is tried by itself, and STRATA_NUMA_POOL=0 turns that
     // off (numa_pool.hpp).  One node: pick_numa_pool says Unchanged and nothing below differs from the pool before the split.
@@ -1104,6 +1107,16 @@ void ExpertPool::diag_pool_print(const char* why) {
 
 ExpertPool::~ExpertPool() {
     if (diag_pool_on() && dg_calls_ > 0) diag_pool_print("end");
+    if (t1_diag_calls_ > 0) {
+        for (int i = 0; i < n_ + (host_works_ ? 1 : 0); ++i) {
+            const auto& s = dg_w_[(size_t) i].t1_total;
+            const double us = 1e-3 / t1_diag_calls_;
+            std::fprintf(stderr, "strata cpu t1 worker: %s=%d layers=%lld compute_us=%.3f dependency_us=%.3f"
+                                 " gu_rows=%.2f down_rows=%.2f idle_layers=%lld\n",
+                         i < n_ ? "worker" : "host", i, (long long) t1_diag_calls_, s.compute * us, s.dependency * us,
+                         double(s.gate_rows) / t1_diag_calls_, double(s.down_rows) / t1_diag_calls_, (long long) s.idle);
+        }
+    }
     const ExpertPool* self = this;
     g_diag_pool.compare_exchange_strong(self, nullptr);
     if (g_numa_owner == this) {
@@ -1355,7 +1368,37 @@ void ExpertPool::wait_done(int n) {
     }
 }
 
-void ExpertPool::native_rows(int e, int r0, int r1) {
+int64_t ExpertPool::t1_begin_rows() const { return t1_trace_ ? now_ns() : 0; }
+
+void ExpertPool::t1_end_rows(int id, int64_t start, int rows, bool gate, int64_t dependency) {
+    if (start == 0 || rows == 0) return;
+    auto& s = dg_w_[size_t(id < 0 ? n_ : id)].t1;
+    if (s.first == 0) s.first = start;
+    s.last = now_ns();
+    s.compute += s.last - start;
+    s.dependency += dependency;
+    (gate ? s.gate_rows : s.down_rows) += rows;
+}
+
+void ExpertPool::t1_finish_trace() {
+    ++t1_diag_calls_;
+    for (int i = 0; i < n_ + (host_works_ ? 1 : 0); ++i) {
+        auto& w = dg_w_[size_t(i)];
+        const auto& s = w.t1;
+        auto& total = w.t1_total;
+        if (s.first != 0 && (t1_trace_->first_rows == 0 || s.first < t1_trace_->first_rows)) t1_trace_->first_rows = s.first;
+        t1_trace_->last_rows = (std::max)(t1_trace_->last_rows, s.last);
+        total.compute += s.compute;
+        total.dependency += s.dependency;
+        total.gate_rows += s.gate_rows;
+        total.down_rows += s.down_rows;
+        total.idle += s.first == 0;
+    }
+    t1_trace_ = nullptr;
+}
+
+void ExpertPool::native_rows(int e, int r0, int r1, int id) {
+    const auto start = t1_begin_rows();
     // the native row phases' work for expert `e` of the batch, rows [r0, r1) of its gate/up (mode 5) or down (mode 6)
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
@@ -1392,6 +1435,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
         else
             native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     }
+    t1_end_rows(id, start, r1 - r0, mode_ == 5);
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
@@ -1404,7 +1448,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int r0 = (int) ((int64_t) per * id / n_), r1 = (int) ((int64_t) per * (id + 1) / n_);
             const int nb = (int) (mrows_ / per);
             if (r1 > r0)
-                for (int e = 0; e < nb; ++e) native_rows(e, r0, r1);
+                for (int e = 0; e < nb; ++e) native_rows(e, r0, r1, id);
         }
         done_.fetch_add(1, std::memory_order_release);
         return;
@@ -1417,6 +1461,15 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         const bool sliced = ci >= 0;
         if (!sliced) ci = claim(epoch);
         if (ci < 0) break;
+        if (mode_ == 10) {
+            // The epoch-checked claim reserves one participant. Its identity, not claim order,
+            // fixes its slice, and returning here prevents any participant from claiming twice.
+            const int part = id >= 0 ? id : n_;
+            for (int e = 0; e < dep_nb_; ++e) dep_task(e * dep_k_gu_ + part, id);
+            for (int e = 0; e < dep_nb_; ++e) dep_task(dep_nb_ * dep_k_gu_ + e * dep_k_dn_ + part, id);
+            done_.fetch_add(1, std::memory_order_release);
+            return;
+        }
         const uint32_t i = (uint32_t) ci;
         const bool dg_task = diag_pool_on() && mode_ >= 5;
         const int64_t dg_t0 = dg_task ? now_ns() : 0;
@@ -1436,7 +1489,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         } else if (mode_ == 8) {
             range_fn_(range_ctx_, (int) i);
         } else if (mode_ == 7) {
-            dep_task((int) i);   // BW-G: the one-batch layer call (STRATA_POOL_DEP)
+            dep_task((int) i, id);   // BW-G: the one-batch layer call (STRATA_POOL_DEP)
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or another family's smaller expert)
@@ -1455,7 +1508,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const int e = (int) (g / h), l0 = (int) (g % h);
                 const int l1 = (int) std::min<int64_t>(h, l0 + (g1 - g));
                 const int r0 = row0 + l0, r1 = row0 + l1;
-                native_rows(e, r0, r1);
+                native_rows(e, r0, r1, id);
                 g += l1 - l0;
             }
         } else {
@@ -1496,27 +1549,34 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
 }
 
 // BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows, then down rows.
-void ExpertPool::dep_task(int i) {
+void ExpertPool::dep_task(int i, int id) {
     const NativeFmt& f = *nfmt_;
+    const auto row = [&](int h, int p, int parts) {
+        // The mapped down rows share a cache line at an unaligned slice boundary.
+        return mode_ == 10 ? (std::min)(h, ((h + 15) / 16 * p / parts) * 16) : int((int64_t) h * p / parts);
+    };
     const int ngu = dep_nb_ * dep_k_gu_;
     if (i < ngu) {
         const int e = i / dep_k_gu_, p = i % dep_k_gu_;
         const int h = (int) f.n_ff;
-        const int r0 = (int) ((int64_t) h * p / dep_k_gu_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_gu_);
+        const int r0 = row(h, p, dep_k_gu_), r1 = row(h, p + 1, dep_k_gu_);
         SplitBufMulti& sb = split_multi_[(size_t) e];
-        const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+        const NativeFmt* const nfmt = t1_formats_ ? &t1_formats_[e] : (mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_);
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+        const auto start = t1_begin_rows();
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
             native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         else
             native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+        t1_end_rows(id, start, r1 - r0, true);
         dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
         return;
     }
     const int j = i - ngu;
     const int e = j / dep_k_dn_, p = j % dep_k_dn_;
     DepExpert& d = dep_[(size_t) e];
+    const auto dependency_start = t1_begin_rows();
     while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
     int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
@@ -1527,14 +1587,16 @@ void ExpertPool::dep_task(int i) {
         while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
     }
     const int h = (int) f.n_embd;
-    const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
-    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+    const int r0 = row(h, p, dep_k_dn_), r1 = row(h, p + 1, dep_k_dn_);
+    const NativeFmt* const nfmt = t1_formats_ ? &t1_formats_[e] : (mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_);
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+    const auto start = t1_begin_rows();
     if (narithmetic_ == NativeArithmetic::WindowInvariant)
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     else
         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+    t1_end_rows(id, start, r1 - r0, false, start - dependency_start);
 }
 
 void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
@@ -1549,7 +1611,7 @@ void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
-    const bool dg = diag_pool_on() && (mode == 5 || mode == 6 || mode == 7);
+    const bool dg = diag_pool_on() && (mode == 5 || mode == 6 || mode == 7 || mode == 10);
     const int64_t dg_a = dg ? now_ns() : 0;
     wait_parked("before a phase");
     const int64_t dg_b = dg ? now_ns() : 0;
@@ -1640,9 +1702,43 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void ExpertPool::t1_static_batch(const NativeFmt& f, int nb) {
+#if defined(STRATA_HAVE_CPU_LUT4)
+    NativeFmt formats[kT1Experts];
+    IqLut4Shadow shadows[kT1Experts];
+    if (iq_lut4_enabled() && !cpu_vnni_ok()) {
+        for (int e = 0; e < nb; ++e) {
+            formats[e] = mjobs_[e].fmt ? *mjobs_[e].fmt : f;
+            if (iq_lut4_supported(formats[e].gu_type) || iq_lut4_supported(formats[e].d_type))
+                shadows[e] = iq_lut4_hold(formats[e]);
+            formats[e].lut4_shadow = shadows[e].get();
+            if (!shadows[e]) formats[e].lut4.source = 0;
+        }
+        t1_formats_ = formats;
+    }
+#else
+    (void) f;
+#endif
+    const int participants = n_ + (host_works_ ? 1 : 0);
+    dep_nb_ = nb;
+    dep_k_gu_ = dep_k_dn_ = participants;
+    for (int e = 0; e < nb; ++e) {
+        dep_[(size_t) e].gu_left.store(participants, std::memory_order_relaxed);
+        dep_[(size_t) e].quant.store(0, std::memory_order_relaxed);
+    }
+    run_phase(10, participants);
+    t1_formats_ = nullptr;
+}
+
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
+    t1_trace_ = t1_trace;
+    if (t1_trace_) {
+        t1_trace_->jobs += n;
+        if (t1_trace_->pool_begin == 0) t1_trace_->pool_begin = now_ns();
+        for (int i = 0; i <= n_; ++i) dg_w_[size_t(i)].t1 = {};
+    }
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
@@ -1650,6 +1746,13 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         nfmt_ = &f;
         narithmetic_ = arithmetic;
         if (dep_on_ && !static_slices_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
+            if (t1_split_ && nb <= kT1Experts && std::all_of(mjobs_, mjobs_ + nb, [](const ExpertJobMulti& job) { return job.nt == 1; })) {
+                const auto a = std::chrono::steady_clock::now();
+                t1_static_batch(f, nb);
+                ms_multi_gu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+                if (diag_pool_on()) ++dg_batches_;
+                continue;
+            }
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
             dep_nb_ = nb;
@@ -1691,6 +1794,10 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
     const auto t_end = std::chrono::steady_clock::now();
+    if (t1_trace_) {
+        t1_trace_->pool_end = now_ns();
+        t1_finish_trace();
+    }
     ms_drain_ += std::chrono::duration<double, std::milli>(t_end - t0).count();
     if (diag_pool_on()) {
         ++dg_calls_;
