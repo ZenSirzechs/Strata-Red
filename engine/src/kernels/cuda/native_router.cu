@@ -210,15 +210,10 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
 // over all experts cancels in the renormalisation), then the softmax of the K selected logits only: 8 expf instead of 256.  The same experts as route_topk, the
 // weights within fp32 rounding of it.  A separate kernel: route_topk (Qwen3.6, the Coder) keeps its bits.
 template <int NE, int K>
-__launch_bounds__(256, 1)
-__global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                  int n_tok) {
+__device__ __forceinline__ void route_logits_row(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                                 float* __restrict__ weights, int lane) {
     static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
     constexpr int V = NE / 32;
-    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
-    if (tk >= n_tok) return;
-    logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
-    const int lane = threadIdx.x;
     float values[V];
 #pragma unroll
     for (int i = 0; i < V; ++i) {
@@ -258,6 +253,39 @@ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __r
     selected_sum = max(selected_sum, 6.103515625e-5f);
     if (lane < K) weights[lane] = w_raw / selected_sum;
 }
+template <int NE, int K>
+__launch_bounds__(256, 1)
+__global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                                  int n_tok) {
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    route_logits_row<NE, K>(logits + (size_t) tk * NE, ids + (size_t) tk * K, weights + (size_t) tk * K, threadIdx.x);
+}
+#if !defined(__HIPCC__)
+__global__ void route_topk_publish(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                                   const int32_t* __restrict__ res, const float4* __restrict__ x, int n4,
+                                   float4* __restrict__ mapped_x, int32_t* __restrict__ mapped_ids,
+                                   uint32_t* seq, uint32_t ring) {
+    __shared__ int32_t top[8];
+    const int tid = threadIdx.x;
+    if (tid < 32) route_logits_row<256, 8>(logits, top, weights, tid);
+    __syncthreads();
+    bool miss = false;
+    if (tid < 8) {
+        const int32_t id = top[tid];
+        ids[tid] = id;
+        mapped_ids[tid] = id;
+        miss = res == nullptr || res[id] < 0;
+    }
+    const bool publish_x = __syncthreads_or(miss);
+    if (publish_x) {
+        for (int i = tid; i < n4; i += blockDim.x) mapped_x[i] = x[i];
+    }
+    if (publish_x || tid < 8) __threadfence_system();
+    __syncthreads();
+    if (tid == 0) *static_cast<volatile uint32_t*>(seq) = ring;
+}
+#endif
 #endif
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
@@ -313,6 +341,17 @@ void native_router_topk_logits(const float* logits, int32_t* ids, float* weights
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+#if !defined(__HIPCC__)
+void native_router_topk_publish(const float* logits, int32_t* ids, float* weights, const int32_t* res,
+                                const float* x, int width, float* mapped_x, int32_t* mapped_ids,
+                                uint32_t* seq, uint32_t ring, void* stream) {
+    route_topk_publish<<<1, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, ids, weights, res, reinterpret_cast<const float4*>(x), width / 4,
+        reinterpret_cast<float4*>(mapped_x), mapped_ids, seq, ring);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+#endif
 #endif
 
 // STRATA_ROUTE_RESIDENT (EXPERIMENTAL, opt-in, changes the output): residency-biased routing for 512 x 10.

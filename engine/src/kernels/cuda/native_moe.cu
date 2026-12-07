@@ -205,6 +205,44 @@ __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4
     sum.w += sh.w;
     output4[c4] = sum;
 }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+__global__ void combine_hybrid_t1(const float4* __restrict__ cpu4, const float4* __restrict__ hits4,
+                                  const int32_t* __restrict__ dst, const int32_t* __restrict__ count,
+                                  const float* __restrict__ weights, const float4* __restrict__ shared4,
+                                  float4* __restrict__ out4, int n4) {
+    const int lane = threadIdx.x;
+    const int c = blockIdx.x * blockDim.x + lane;
+    const int nh = *count;
+    int mask = lane < nh ? 1 << dst[lane] : 0;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) mask |= __shfl_xor_sync(0xffffffffu, mask, d);
+    if (c >= n4) return;
+
+    float4 sum;
+#pragma unroll
+    for (int rank = 0; rank < KU; ++rank) {
+        const int i = rank * n4 + c;
+        float4 p;
+        if (mask & (1 << rank)) {
+            p = hits4[i];
+            // The unfused copy zeros GPU rows before add_hits adds the GPU output.
+            p.x = __fadd_rn(0.0f, p.x); p.y = __fadd_rn(0.0f, p.y);
+            p.z = __fadd_rn(0.0f, p.z); p.w = __fadd_rn(0.0f, p.w);
+        } else {
+            p = cpu4[i];
+        }
+        const float w = __ldg(weights + rank);
+        if (rank == 0) {
+            sum = make_float4(p.x * w, p.y * w, p.z * w, p.w * w);
+        } else {
+            sum.x = fmaf(p.x, w, sum.x); sum.y = fmaf(p.y, w, sum.y);
+            sum.z = fmaf(p.z, w, sum.z); sum.w = fmaf(p.w, w, sum.w);
+        }
+    }
+    const float4 sh = shared4[c];
+    out4[c] = make_float4(sum.x + sh.x, sum.y + sh.y, sum.z + sh.z, sum.w + sh.w);
+}
+#endif
 bool valid_span(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % alignof(float) == 0 && bytes <= UINTPTR_MAX - address;
@@ -235,6 +273,17 @@ void launch_combine(const float* parts, const float* weights, const float* share
 }
 void native_moe_combine_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_moe_combine_enabled() { return enabled.load(std::memory_order_relaxed); }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+void native_moe_combine_hybrid_t1(const float* cpu_rows, const float* hits, const int32_t* dst, const int32_t* count,
+                                  const float* weights, const float* shared, float* output, int width, void* stream) {
+    const int n4 = width / 4;
+    combine_hybrid_t1<<<(n4 + 31) / 32, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float4*>(cpu_rows), reinterpret_cast<const float4*>(hits), dst, count, weights,
+        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+#endif
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream) {
     if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15)
