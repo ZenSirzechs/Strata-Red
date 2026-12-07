@@ -33,6 +33,16 @@ constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;   // routed ex
 constexpr int64_t FFC = strata::core::kCompiledGeometry.n_ff;   // the routed (and shared) expert width: 640 for Flash-Next
 constexpr int S = strata::core::kCompiledGeometry.ssm_state_size, HK = strata::core::kCompiledGeometry.ssm_k_heads, HV = strata::core::kCompiledGeometry.ssm_v_heads, C = strata::core::kCompiledGeometry.ssm_conv_channels;
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+bool prefill_gr_fast() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PREFILL_GR_FAST");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return on && N == 2048 && HC == 4 && LR == 256;
+}
+#endif
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -272,6 +282,64 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
     }
 }
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// Two warps per row. Each lane keeps the four adjacent virtual threads' values across the RMS reduction.
+template<int Width = N>
+__global__ void __launch_bounds__(256, 3) gr_write_norm_rs_fast_kernel(
+    float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj, int64_t inj_ld,
+    const float* __restrict__ w, float eps, float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
+    uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
+    static_assert(Width % 256 == 0);
+    __shared__ float partial[HC][8], scale[HC];
+    const int c = threadIdx.x / 64, d4 = threadIdx.x % 64;
+    const int64_t t = blockIdx.x;
+    const int64_t row = t * HC + c;
+    const int64_t xo = t * ldx + c * Width;
+    auto* r4 = reinterpret_cast<float4*>(R + row * Width);
+    const auto* bo4 = reinterpret_cast<const float4*>(bo + t * Width);
+    const auto* w4 = reinterpret_cast<const float4*>(w + c * Width);
+    auto* x4 = reinterpret_cast<uint2*>(xn16 + xo);
+    auto* lo4 = xn16_lo ? reinterpret_cast<uint2*>(xn16_lo + xo) : nullptr;
+    const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    float4 v[Width / 256];
+    float4 ss = make_float4(0, 0, 0, 0);
+#pragma unroll
+    for (int k = 0; k < Width / 256; ++k) {
+        const int i = d4 + k * 64;
+        const float4 r = r4[i], b = bo4[i];
+        const float4 x = make_float4(fmaf(b.x, sc, r.x), fmaf(b.y, sc, r.y), fmaf(b.z, sc, r.z), fmaf(b.w, sc, r.w));
+        r4[i] = v[k] = x;
+        ss.x += x.x * x.x; ss.y += x.y * x.y; ss.z += x.z * x.z; ss.w += x.w * x.w;
+    }
+    // Virtual warp offsets 16, 8, 4 cross lanes. Offsets 2 and 1 combine the four sums in a lane.
+#pragma unroll
+    for (int d = 4; d > 0; d >>= 1) {
+        ss.x += __shfl_xor_sync(0xffffffffu, ss.x, d); ss.y += __shfl_xor_sync(0xffffffffu, ss.y, d);
+        ss.z += __shfl_xor_sync(0xffffffffu, ss.z, d); ss.w += __shfl_xor_sync(0xffffffffu, ss.w, d);
+    }
+    if ((d4 & 7) == 0) partial[c][d4 / 8] = (ss.x + ss.z) + (ss.y + ss.w);
+    __syncthreads();
+    if (d4 < 32) {
+        const float sum = warp_sum(d4 < 8 ? partial[c][d4] : 0.0f);
+        if (d4 == 0) scale[c] = rs_out[row] = rsqrtf(sum / (float) Width + eps);
+    }
+    __syncthreads();
+    const float rs = scale[c];
+#pragma unroll
+    for (int k = 0; k < Width / 256; ++k) {
+        const int i = d4 + k * 64;
+        const float4 a = w4[i], x = v[k];
+        const float y0 = x.x * rs * a.x, y1 = x.y * rs * a.y, y2 = x.z * rs * a.z, y3 = x.w * rs * a.w;
+        const uint16_t h0 = act16(y0), h1 = act16(y1), h2 = act16(y2), h3 = act16(y3);
+        const uint16_t o0 = f16img ? bf_to_hf_conv(h0) : h0, o1 = f16img ? bf_to_hf_conv(h1) : h1;
+        const uint16_t o2 = f16img ? bf_to_hf_conv(h2) : h2, o3 = f16img ? bf_to_hf_conv(h3) : h3;
+        x4[i] = make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16));
+        if (lo4)
+            lo4[i] = make_uint2((uint32_t) bf_lo(y0, h0) | ((uint32_t) bf_lo(y1, h1) << 16),
+                                (uint32_t) bf_lo(y2, h2) | ((uint32_t) bf_lo(y3, h3) << 16));
+    }
+}
+#endif
 // S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write, its control vector and the next half's norm in one
 // pass over R (was gr_write + cvec_apply + gr_norm_rs: three).  The write is gr_write_kernel's, the vector
 // cvec_kernel's (the same per-thread dot order over d = tid + 256 k, the same two-level xor reduction), the norm
@@ -2875,7 +2943,8 @@ __device__ __forceinline__ void uc_mma(float (&d)[4], const unsigned (&a)[4], un
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 #endif
-__global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* __restrict__ lo16,
+template<int MT = 2>
+__global__ void __launch_bounds__(UC_BM * 4 / MT, 2) gr_upmix_cuda_kernel(const uint16_t* __restrict__ lo16,
                                                               const uint16_t* __restrict__ wu,
                                                               const float* __restrict__ R, const float* __restrict__ rs,
                                                               const float* __restrict__ w, float* __restrict__ mixed,
@@ -2883,6 +2952,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                                                               uint16_t* __restrict__ mixed_h,
                                                               int64_t T, int swz, bool pf) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NT = UC_BM * 4 / MT;
     __shared__ __align__(16) uint16_t sA[2][UC_BM][UC_LD];
     __shared__ __align__(16) uint16_t sB[2][HC * UC_BD][UC_LD];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
@@ -2903,25 +2973,25 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
     // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM.  Not on
     // a 6 MB L2 with two blocks an SM in flight (pf false, below): 164 blocks x 64 KB evict each other's rows before the
     // epilogue, so R was read twice
-    for (int i = tid; pf && i < UC_BM * HC; i += 256) {
+    for (int i = tid; pf && i < UC_BM * HC; i += NT) {
         const int64_t t = t0 + i / HC;
         if (t < T) uc_pf_l2(R + t * D + (i % HC) * N + d0);
     }
     auto stage = [&](int kc, int buf) {
-        for (int i = tid; i < UC_BM * (UC_KC / 8); i += 256) {
+        for (int i = tid; i < UC_BM * (UC_KC / 8); i += NT) {
             const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
             const int64_t t = t0 + r < T ? t0 + r : T - 1;   // the last tile's missing rows read a real row, unused
             uc_cp16(&sA[buf][r][q * 8], lo16 + t * LR + kc * UC_KC + q * 8);
         }
-        for (int i = tid; i < HC * UC_BD * (UC_KC / 8); i += 256) {
+        for (int i = tid; i < HC * UC_BD * (UC_KC / 8); i += NT) {
             const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
             uc_cp16(&sB[buf][r][q * 8], wu + ((int64_t) (r / UC_BD) * N + d0 + r % UC_BD) * LR + kc * UC_KC + q * 8);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
-    float acc[2][HC][2][4];
+    float acc[MT][HC][2][4];
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt)
+    for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
         for (int c = 0; c < HC; ++c)
 #pragma unroll
@@ -2941,15 +3011,15 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
         __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < UC_KC / 16; ++ks) {
-            unsigned a[2][4];
+            unsigned a[MT][4];
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) uc_ldm4(a[mt], &sA[buf][wm * 32 + mt * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
+            for (int mt = 0; mt < MT; ++mt) uc_ldm4(a[mt], &sA[buf][(wm * MT + mt) * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
                 unsigned b[4];   // b[0..1]: columns 0-7 of this warp's 16, b[2..3]: 8-15 (k 0-7, 8-15 each)
                 uc_ldm4(b, &sB[buf][c * UC_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3)][ks * 16 + ((lane >> 3) & 1) * 8]);
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
+                for (int mt = 0; mt < MT; ++mt) {
                     uc_mma(acc[mt][c][0], a[mt], b[0], b[1]);
                     uc_mma(acc[mt][c][1], a[mt], b[2], b[3]);
                 }
@@ -2958,10 +3028,10 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
         __syncthreads();   // every read of `buf` before stage(kc + 2) refills it
     }
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt)
+    for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const int64_t t = t0 + wm * 32 + mt * 16 + (lane >> 2) + h * 8;
+            const int64_t t = t0 + (wm * MT + mt) * 16 + (lane >> 2) + h * 8;
             if (t >= T) continue;
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
@@ -3130,7 +3200,15 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return v != nullptr && v[0] != '\0' ? (v[0] != '0' ? 1 : 0) : -1;
     }();
     const bool pf = pf_env >= 0 ? pf_env == 1 : !uc_measured;
-    gr_upmix_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
+#ifdef STRATA_Q4_OPT
+    if (uc_measured && prefill_gr_fast()) {
+        gr_upmix_cuda_kernel<1><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 512, 0, (cudaStream_t) stream>>>(
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, swz, pf);
+        check("gr_upmix");
+        return true;
+    }
+#endif
+    gr_upmix_cuda_kernel<><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
         lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, swz, pf);
     check("gr_upmix");
     return true;
@@ -3138,6 +3216,17 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    const int64_t stride = ldx > 0 ? ldx : D;
+    if (prefill_gr_fast() && (stride & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(bo) | reinterpret_cast<uintptr_t>(w_norm_next)) & 15u) == 0 &&
+        ((reinterpret_cast<uintptr_t>(xn16) | reinterpret_cast<uintptr_t>(xn16_lo)) & 7u) == 0) {
+        gr_write_norm_rs_fast_kernel<><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, xn16_lo, stride, f16img);
+        check("gr_write_norm_rs_fast");
+        return;
+    }
+#endif
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
                                                                                       rs, xn16, xn16_lo,
                                                                                       ldx > 0 ? ldx : D, f16img ? 1 : 0);
