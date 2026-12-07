@@ -34,6 +34,16 @@ constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;   // routed ex
 constexpr int64_t FFC = strata::core::kCompiledGeometry.n_ff;   // the routed (and shared) expert width: 640 for Flash-Next
 constexpr int S = strata::core::kCompiledGeometry.ssm_state_size, HK = strata::core::kCompiledGeometry.ssm_k_heads, HV = strata::core::kCompiledGeometry.ssm_v_heads, C = strata::core::kCompiledGeometry.ssm_conv_channels;
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+bool prefill_gr_fast() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PREFILL_GR_FAST");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return on && N == 2048 && HC == 4 && LR == 256;
+}
+#endif
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -470,6 +480,64 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
             for (int wi_idx = 0; wi_idx < 8; ++wi_idx) tot += inj_sh[tid][wi_idx];
             inj_out[t * HC + tid] = tot;
         }
+    }
+}
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// Two warps per row. Each lane keeps the four adjacent virtual threads' values across the RMS reduction.
+template<int Width = N>
+__global__ void __launch_bounds__(256, 3) gr_write_norm_rs_fast_kernel(
+    float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj, int64_t inj_ld,
+    const float* __restrict__ w, float eps, float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
+    uint16_t* __restrict__ xn16_lo, int64_t ldx, int f16img) {
+    static_assert(Width % 256 == 0);
+    __shared__ float partial[HC][8], scale[HC];
+    const int c = threadIdx.x / 64, d4 = threadIdx.x % 64;
+    const int64_t t = blockIdx.x;
+    const int64_t row = t * HC + c;
+    const int64_t xo = t * ldx + c * Width;
+    auto* r4 = reinterpret_cast<float4*>(R + row * Width);
+    const auto* bo4 = reinterpret_cast<const float4*>(bo + t * Width);
+    const auto* w4 = reinterpret_cast<const float4*>(w + c * Width);
+    auto* x4 = reinterpret_cast<uint2*>(xn16 + xo);
+    auto* lo4 = xn16_lo ? reinterpret_cast<uint2*>(xn16_lo + xo) : nullptr;
+    const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    float4 v[Width / 256];
+    float4 ss = make_float4(0, 0, 0, 0);
+#pragma unroll
+    for (int k = 0; k < Width / 256; ++k) {
+        const int i = d4 + k * 64;
+        const float4 r = r4[i], b = bo4[i];
+        const float4 x = make_float4(fmaf(b.x, sc, r.x), fmaf(b.y, sc, r.y), fmaf(b.z, sc, r.z), fmaf(b.w, sc, r.w));
+        r4[i] = v[k] = x;
+        ss.x += x.x * x.x; ss.y += x.y * x.y; ss.z += x.z * x.z; ss.w += x.w * x.w;
+    }
+    // Virtual warp offsets 16, 8, 4 cross lanes. Offsets 2 and 1 combine the four sums in a lane.
+#pragma unroll
+    for (int d = 4; d > 0; d >>= 1) {
+        ss.x += __shfl_xor_sync(0xffffffffu, ss.x, d); ss.y += __shfl_xor_sync(0xffffffffu, ss.y, d);
+        ss.z += __shfl_xor_sync(0xffffffffu, ss.z, d); ss.w += __shfl_xor_sync(0xffffffffu, ss.w, d);
+    }
+    if ((d4 & 7) == 0) partial[c][d4 / 8] = (ss.x + ss.z) + (ss.y + ss.w);
+    __syncthreads();
+    if (d4 < 32) {
+        const float sum = warp_sum(d4 < 8 ? partial[c][d4] : 0.0f);
+        if (d4 == 0) scale[c] = rs_out[row] = rsqrtf(sum / (float) Width + eps);
+    }
+    __syncthreads();
+    const float rs = scale[c];
+#pragma unroll
+    for (int k = 0; k < Width / 256; ++k) {
+        const int i = d4 + k * 64;
+        const float4 a = w4[i], x = v[k];
+        const float y0 = x.x * rs * a.x, y1 = x.y * rs * a.y, y2 = x.z * rs * a.z, y3 = x.w * rs * a.w;
+        const uint16_t h0 = act16(y0), h1 = act16(y1), h2 = act16(y2), h3 = act16(y3);
+        const uint16_t o0 = f16img ? bf_to_hf_conv(h0) : h0, o1 = f16img ? bf_to_hf_conv(h1) : h1;
+        const uint16_t o2 = f16img ? bf_to_hf_conv(h2) : h2, o3 = f16img ? bf_to_hf_conv(h3) : h3;
+        x4[i] = make_uint2((uint32_t) o0 | ((uint32_t) o1 << 16), (uint32_t) o2 | ((uint32_t) o3 << 16));
+        if (lo4)
+            lo4[i] = make_uint2((uint32_t) bf_lo(y0, h0) | ((uint32_t) bf_lo(y1, h1) << 16),
+                                (uint32_t) bf_lo(y2, h2) | ((uint32_t) bf_lo(y3, h3) << 16));
     }
 }
 #endif
@@ -3636,6 +3704,16 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
             check("gr_write_norm_rs_tok");
             return;
         }
+#if defined(STRATA_Q4_OPT)
+        if (prefill_gr_fast() && (eff_ldx & 3) == 0 &&
+            ((reinterpret_cast<uintptr_t>(R) | reinterpret_cast<uintptr_t>(bo) | reinterpret_cast<uintptr_t>(w_norm_next)) & 15u) == 0 &&
+            ((reinterpret_cast<uintptr_t>(xn16) | reinterpret_cast<uintptr_t>(xn16_lo)) & 7u) == 0) {
+            gr_write_norm_rs_fast_kernel<><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+                R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, xn16_lo, eff_ldx, f16img);
+            check("gr_write_norm_rs_fast");
+            return;
+        }
+#endif
     }
 #endif
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
