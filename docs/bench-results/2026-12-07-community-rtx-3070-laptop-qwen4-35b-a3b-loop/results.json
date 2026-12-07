@@ -1,0 +1,1378 @@
+{
+ "schema": "one object per engine run; speeds are the engine's own timing lines (decode/prefill); output_ids_md5_8 = first 8 hex of md5 of the \"output :\" line, equal values mean identical generated tokens",
+ "machine": {
+  "gpu": "NVIDIA GeForce RTX 3070 Laptop GPU, 16384 MiB, sm_86, PCIe gen3 x16 max, 100 W max power limit",
+  "driver": "621.40 (CUDA 13.5)",
+  "cpu": "AMD Ryzen 7 5800H (Zen 3, 8 cores, 16 threads)",
+  "ram": "64 GB DDR4-3200 (63.4 GiB visible)",
+  "os": "Windows 11 Pro build 26300",
+  "storage": "models on NVMe SSD",
+  "power": "AC, checked before each run except where noted"
+ },
+ "build": {
+  "tool": "strata.exe (CLI generate), engine 0.1.75.2, MSVC + CUDA 13.5, build-q4_lite (sm_86)",
+  "baseline": "f81b5bc73 on github.com/ZenSirzechs/Strata-Red (not in upstream main)",
+  "switches": "ed6c7ea99 (perf/gr-iq-fast-decode) on github.com/ZenSirzechs/Strata-Red"
+ },
+ "prompts": {
+  "chat38": "39 token ids in prompt-chat38.txt (text in prompt-chat38-text.txt); the engine prefills 38 and feeds the last to decode",
+  "rep16k": "the chat38 user text repeated to 16,000 tokens",
+  "rep64k": "the chat38 user text repeated to 64,000 tokens",
+  "docs64k": "the first 65,536 tokens of docs/*.md (sorted by name) at f81b5bc73, no chat template",
+  "docs20k": "the first 20,000 tokens of docs64k",
+  "heldout_docs_details": "chat-wrapped 2,000-token excerpt of docs/DETAILS.md",
+  "heldout_cpp_source": "chat-wrapped 2,000-token excerpt of engine/src/core/expert_source.cpp"
+ },
+ "runs": [
+  {
+   "test": "A_decode_switches_8k",
+   "label": "baseline",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 1,
+   "decode_tok_s": 52.83,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "switches unset",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 1,
+   "decode_tok_s": 52.81,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "GR_FAST",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 1,
+   "decode_tok_s": 56.22,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "baseline",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 2,
+   "decode_tok_s": 52.79,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "switches unset",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 2,
+   "decode_tok_s": 52.89,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "GR_FAST",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 2,
+   "decode_tok_s": 56.06,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "baseline",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 3,
+   "decode_tok_s": 52.76,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "switches unset",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 3,
+   "decode_tok_s": 52.14,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "GR_FAST",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 3,
+   "decode_tok_s": 56.19,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "baseline",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 4,
+   "decode_tok_s": 52.94,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "GR_FAST",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 4,
+   "decode_tok_s": 56.13,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "GR_FAST+IQ_FAST",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 1,
+   "decode_tok_s": 60.14,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "baseline",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 5,
+   "decode_tok_s": 52.76,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "GR_FAST",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 5,
+   "decode_tok_s": 56.26,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "GR_FAST+IQ_FAST",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 2,
+   "decode_tok_s": 60.14,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "baseline",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 6,
+   "decode_tok_s": 52.98,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "GR_FAST",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 6,
+   "decode_tok_s": 56.19,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k",
+   "label": "GR_FAST+IQ_FAST",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 3,
+   "decode_tok_s": 59.98,
+   "output_ids_md5_8": "e5a1db47"
+  },
+  {
+   "test": "A_decode_switches_8k_256",
+   "label": "GR+IQ, DF_BRANCH=0",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "0"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 60.64,
+   "output_ids_md5_8": "23813f42"
+  },
+  {
+   "test": "A_decode_switches_8k_256",
+   "label": "GR+IQ, DF_BRANCH=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 61.51,
+   "output_ids_md5_8": "23813f42"
+  },
+  {
+   "test": "A_decode_switches_8k_256",
+   "label": "GR+IQ, DF_BRANCH=0",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "0"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 60.53,
+   "output_ids_md5_8": "23813f42"
+  },
+  {
+   "test": "A_decode_switches_8k_256",
+   "label": "GR+IQ, DF_BRANCH=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 61.44,
+   "output_ids_md5_8": "23813f42"
+  },
+  {
+   "test": "A_decode_switches_8k_256",
+   "label": "GR+IQ, DF_BRANCH=0",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "0"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 3,
+   "decode_tok_s": 60.53,
+   "output_ids_md5_8": "23813f42"
+  },
+  {
+   "test": "A_decode_switches_8k_256",
+   "label": "GR+IQ, DF_BRANCH=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 3,
+   "decode_tok_s": 61.37,
+   "output_ids_md5_8": "23813f42"
+  },
+  {
+   "test": "B_modes_8k",
+   "label": "loop, no draft",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 1,
+   "decode_tok_s": 52.89
+  },
+  {
+   "test": "B_modes_8k",
+   "label": "loop, no draft",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 2,
+   "decode_tok_s": 52.96
+  },
+  {
+   "test": "B_modes_8k",
+   "label": "loop + MTP --spec 2",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 1,
+   "decode_tok_s": 69.0,
+   "draft_accept": "30/33"
+  },
+  {
+   "test": "B_modes_8k",
+   "label": "loop + MTP --spec 3",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 1,
+   "decode_tok_s": 77.45,
+   "draft_accept": "41/44"
+  },
+  {
+   "test": "B_modes_8k_256",
+   "label": "loop, no draft",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 53.33
+  },
+  {
+   "test": "B_modes_8k_256",
+   "label": "loop + MTP --spec 3",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 72.94,
+   "draft_accept": "133/158"
+  },
+  {
+   "test": "B_modes_8k_256",
+   "label": "loop + MTP --spec 4",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 64.52,
+   "draft_accept": "121/170"
+  },
+  {
+   "test": "B_modes_8k",
+   "label": "no loop adapter",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 1,
+   "decode_tok_s": 95.11
+  },
+  {
+   "test": "B_modes_8k",
+   "label": "no loop adapter, --suffix-draft 3",
+   "binary": "f81b5bc73 (fork main + looped-qwen4-exp-v1, before the switches)",
+   "env": {},
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 64,
+   "run": 1,
+   "decode_tok_s": 100.76,
+   "note": "output differs from the no-draft run from token 47",
+   "draft_accept": "11/29"
+  },
+  {
+   "test": "C_context_cap",
+   "label": "8k cap",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 8192,
+   "prompt": "chat38",
+   "max_new": 128,
+   "run": 1,
+   "decode_tok_s": 57.85,
+   "expert_slots": 10240
+  },
+  {
+   "test": "C_context_cap",
+   "label": "32k cap",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 32768,
+   "prompt": "chat38",
+   "max_new": 128,
+   "run": 1,
+   "decode_tok_s": 49.53
+  },
+  {
+   "test": "C_context_cap",
+   "label": "128k cap",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 128,
+   "run": 1,
+   "decode_tok_s": 47.59,
+   "expert_slots": 8190
+  },
+  {
+   "test": "C_context_cap",
+   "label": "128k cap",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 128,
+   "run": 2,
+   "decode_tok_s": 47.42,
+   "expert_slots": 8190
+  },
+  {
+   "test": "C_context_cap",
+   "label": "32k cap, 16k prompt",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 32768,
+   "prompt": "rep16k",
+   "max_new": 128,
+   "run": 1,
+   "decode_tok_s": 47.87,
+   "prefill_tok_s": 1193.33
+  },
+  {
+   "test": "C_context_cap",
+   "label": "128k cap, 64k prompt",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 128,
+   "run": 1,
+   "decode_tok_s": 43.96,
+   "prefill_tok_s": 1158.53
+  },
+  {
+   "test": "D_verify_hybrid_fast_128k",
+   "label": "HYBRID_FAST=0",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "0"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 512,
+   "run": 1,
+   "decode_tok_s": 49.43
+  },
+  {
+   "test": "D_verify_hybrid_fast_128k",
+   "label": "HYBRID_FAST=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 512,
+   "run": 1,
+   "decode_tok_s": 51.75
+  },
+  {
+   "test": "D_verify_hybrid_fast_128k",
+   "label": "HYBRID_FAST=1 + CPU_LUT4=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_CPU_LUT4": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 512,
+   "run": 1,
+   "decode_tok_s": 51.74
+  },
+  {
+   "test": "D_verify_hybrid_fast_128k",
+   "label": "HYBRID_FAST=0",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "0"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 512,
+   "run": 2,
+   "decode_tok_s": 49.77
+  },
+  {
+   "test": "D_verify_hybrid_fast_128k",
+   "label": "HYBRID_FAST=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 512,
+   "run": 2,
+   "decode_tok_s": 51.58
+  },
+  {
+   "test": "D_verify_hybrid_fast_128k",
+   "label": "HYBRID_FAST=1 + CPU_LUT4=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_CPU_LUT4": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 512,
+   "run": 2,
+   "decode_tok_s": 51.89
+  },
+  {
+   "test": "D_verify_hybrid_fast_128k",
+   "label": "HYBRID_FAST=0",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "0"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 512,
+   "run": 3,
+   "decode_tok_s": 49.66
+  },
+  {
+   "test": "D_verify_hybrid_fast_128k",
+   "label": "HYBRID_FAST=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 512,
+   "run": 3,
+   "decode_tok_s": 51.69
+  },
+  {
+   "test": "D_verify_hybrid_fast_128k",
+   "label": "HYBRID_FAST=1 + CPU_LUT4=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_CPU_LUT4": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 512,
+   "run": 3,
+   "decode_tok_s": 51.48
+  },
+  {
+   "test": "D_verify_hybrid_fast_128k",
+   "label": "HYBRID_FAST=0, 64k prompt",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 512,
+   "run": 1,
+   "decode_tok_s": 45.81
+  },
+  {
+   "test": "D_verify_hybrid_fast_128k",
+   "label": "HYBRID_FAST=1 + CPU_LUT4=1, 64k prompt",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_CPU_LUT4": "1"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 512,
+   "run": 1,
+   "decode_tok_s": 47.32
+  },
+  {
+   "test": "E_prefill_gr_fast_64k",
+   "label": "PREFILL_GR_FAST=0",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_PREFILL_GR_FAST": "0"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 16,
+   "run": 1,
+   "decode_tok_s": 40.46,
+   "prefill_tokens": 63999,
+   "prefill_ms": 55374.9,
+   "output_ids_md5_8": "7e28d395"
+  },
+  {
+   "test": "E_prefill_gr_fast_64k",
+   "label": "PREFILL_GR_FAST=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_PREFILL_GR_FAST": "1"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 16,
+   "run": 1,
+   "decode_tok_s": 40.77,
+   "prefill_tokens": 63999,
+   "prefill_ms": 54313.9,
+   "output_ids_md5_8": "7e28d395"
+  },
+  {
+   "test": "E_prefill_gr_fast_64k",
+   "label": "PREFILL_GR_FAST=0",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_PREFILL_GR_FAST": "0"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 16,
+   "run": 2,
+   "decode_tok_s": 40.78,
+   "prefill_tokens": 63999,
+   "prefill_ms": 55435.4,
+   "output_ids_md5_8": "7e28d395"
+  },
+  {
+   "test": "E_prefill_gr_fast_64k",
+   "label": "PREFILL_GR_FAST=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_PREFILL_GR_FAST": "1"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 16,
+   "run": 2,
+   "decode_tok_s": 40.71,
+   "prefill_tokens": 63999,
+   "prefill_ms": 54336.9,
+   "output_ids_md5_8": "7e28d395"
+  },
+  {
+   "test": "F_loop_prefill_fast_20k",
+   "label": "build before LOOP_PREFILL_FAST",
+   "binary": "3f698d393 (perf/gr-iq-fast-decode, before LOOP_PREFILL_FAST)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 32768,
+   "prompt": "docs20k",
+   "max_new": 32,
+   "run": 1,
+   "prefill_tokens": 19999,
+   "prefill_ms": 17340.3,
+   "output_ids_md5_8": "02f6f6d9"
+  },
+  {
+   "test": "F_loop_prefill_fast_20k",
+   "label": "LOOP_PREFILL_FAST unset",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 32768,
+   "prompt": "docs20k",
+   "max_new": 32,
+   "run": 1,
+   "prefill_tokens": 19999,
+   "prefill_ms": 17343.1,
+   "output_ids_md5_8": "02f6f6d9"
+  },
+  {
+   "test": "F_loop_prefill_fast_20k",
+   "label": "LOOP_PREFILL_FAST=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_LOOP_PREFILL_FAST": "1"
+   },
+   "max_context": 32768,
+   "prompt": "docs20k",
+   "max_new": 32,
+   "run": 1,
+   "prefill_tokens": 19999,
+   "prefill_ms": 10909.9,
+   "output_ids_md5_8": "02f6f6d9"
+  },
+  {
+   "test": "G_full_stack_128k",
+   "label": "default path, original profile",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {},
+   "max_context": 131072,
+   "prompt": "heldout_docs_details",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 42.73,
+   "prefill_tokens": 1999,
+   "prefill_ms": 2312.8,
+   "expert_profile": "expert-profile-40x256.bin"
+  },
+  {
+   "test": "G_full_stack_128k",
+   "label": "all six switches, traced profile",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_PREFILL_GR_FAST": "1",
+    "STRATA_LOOP_PREFILL_FAST": "1"
+   },
+   "max_context": 131072,
+   "prompt": "heldout_docs_details",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 51.79,
+   "prefill_tokens": 1999,
+   "prefill_ms": 2099.2,
+   "expert_profile": "expert-profile-40x256-loop-traced.bin"
+  },
+  {
+   "test": "G_full_stack_128k",
+   "label": "default path, original profile",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {},
+   "max_context": 131072,
+   "prompt": "heldout_docs_details",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 43.04,
+   "prefill_tokens": 1999,
+   "prefill_ms": 2393.9,
+   "expert_profile": "expert-profile-40x256.bin"
+  },
+  {
+   "test": "G_full_stack_128k",
+   "label": "all six switches, traced profile",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_PREFILL_GR_FAST": "1",
+    "STRATA_LOOP_PREFILL_FAST": "1"
+   },
+   "max_context": 131072,
+   "prompt": "heldout_docs_details",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 50.9,
+   "prefill_tokens": 1999,
+   "prefill_ms": 2064.6,
+   "expert_profile": "expert-profile-40x256-loop-traced.bin"
+  },
+  {
+   "test": "G_full_stack_128k",
+   "label": "default path, original profile",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {},
+   "max_context": 131072,
+   "prompt": "heldout_cpp_source",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 42.94,
+   "prefill_tokens": 1999,
+   "prefill_ms": 2352.6,
+   "expert_profile": "expert-profile-40x256.bin"
+  },
+  {
+   "test": "G_full_stack_128k",
+   "label": "all six switches, traced profile",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_PREFILL_GR_FAST": "1",
+    "STRATA_LOOP_PREFILL_FAST": "1"
+   },
+   "max_context": 131072,
+   "prompt": "heldout_cpp_source",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 50.53,
+   "prefill_tokens": 1999,
+   "prefill_ms": 2380.2,
+   "expert_profile": "expert-profile-40x256-loop-traced.bin"
+  },
+  {
+   "test": "G_full_stack_128k",
+   "label": "default path, original profile",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {},
+   "max_context": 131072,
+   "prompt": "heldout_cpp_source",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 42.56,
+   "prefill_tokens": 1999,
+   "prefill_ms": 2362.8,
+   "expert_profile": "expert-profile-40x256.bin"
+  },
+  {
+   "test": "G_full_stack_128k",
+   "label": "all six switches, traced profile",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_PREFILL_GR_FAST": "1",
+    "STRATA_LOOP_PREFILL_FAST": "1"
+   },
+   "max_context": 131072,
+   "prompt": "heldout_cpp_source",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 51.19,
+   "prefill_tokens": 1999,
+   "prefill_ms": 2281.3,
+   "expert_profile": "expert-profile-40x256-loop-traced.bin"
+  },
+  {
+   "test": "G_full_stack_128k",
+   "label": "default path, original profile",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {},
+   "max_context": 131072,
+   "prompt": "docs64k",
+   "max_new": 128,
+   "run": 1,
+   "decode_tok_s": 40.5,
+   "prefill_tokens": 65535,
+   "prefill_ms": 57853.3,
+   "expert_profile": "expert-profile-40x256.bin"
+  },
+  {
+   "test": "G_full_stack_128k",
+   "label": "all six switches, traced profile",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_VERIFY_HYBRID_FAST": "1",
+    "STRATA_PREFILL_GR_FAST": "1",
+    "STRATA_LOOP_PREFILL_FAST": "1"
+   },
+   "max_context": 131072,
+   "prompt": "docs64k",
+   "max_new": 128,
+   "run": 1,
+   "decode_tok_s": 47.6,
+   "prefill_tokens": 65535,
+   "prefill_ms": 32694.2,
+   "expert_profile": "expert-profile-40x256-loop-traced.bin"
+  },
+  {
+   "test": "H_no_gain",
+   "label": "CPU_LUT4 v1 off",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 49.06
+  },
+  {
+   "test": "H_no_gain",
+   "label": "CPU_LUT4 v1 on (inline transcode)",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_CPU_LUT4": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 42.53
+  },
+  {
+   "test": "H_no_gain",
+   "label": "CPU_LUT4 v1 off",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 49.47
+  },
+  {
+   "test": "H_no_gain",
+   "label": "CPU_LUT4 v1 on (inline transcode)",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_CPU_LUT4": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 42.48
+  },
+  {
+   "test": "H_no_gain",
+   "label": "CPU_LUT4 v2 off",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 49.13
+  },
+  {
+   "test": "H_no_gain",
+   "label": "CPU_LUT4 v2 on (background transcode)",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_CPU_LUT4": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 49.75
+  },
+  {
+   "test": "H_no_gain",
+   "label": "CPU_LUT4 v2 off",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 49.09
+  },
+  {
+   "test": "H_no_gain",
+   "label": "CPU_LUT4 v2 on (background transcode)",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_CPU_LUT4": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 48.58
+  },
+  {
+   "test": "H_no_gain",
+   "label": "TOPK_SPLIT unset",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 128,
+   "run": 1,
+   "decode_tok_s": 47.42
+  },
+  {
+   "test": "H_no_gain",
+   "label": "STRATA_TOPK_SPLIT=1",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_TOPK_SPLIT": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 128,
+   "run": 1,
+   "decode_tok_s": 45.49
+  },
+  {
+   "test": "H_no_gain",
+   "label": "TOPK_SPLIT unset, 64k prompt",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 128,
+   "run": 1,
+   "decode_tok_s": 43.96
+  },
+  {
+   "test": "H_no_gain",
+   "label": "STRATA_TOPK_SPLIT=1, 64k prompt",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1",
+    "STRATA_TOPK_SPLIT": "1"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 128,
+   "run": 1,
+   "decode_tok_s": 42.01
+  },
+  {
+   "test": "H_kv_format_128k",
+   "label": "--kv int8",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 48.82,
+   "expert_slots": 8190
+  },
+  {
+   "test": "H_kv_format_128k",
+   "label": "--kv int8",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 48.77,
+   "expert_slots": 8190
+  },
+  {
+   "test": "H_kv_format_128k",
+   "label": "--kv int8, 64k prompt",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 256,
+   "run": 1,
+   "prefill_tok_s": 1157.98,
+   "expert_slots": 8190
+  },
+  {
+   "test": "H_kv_format_128k",
+   "label": "--kv k8v4",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 48.77,
+   "expert_slots": 8669
+  },
+  {
+   "test": "H_kv_format_128k",
+   "label": "--kv k8v4",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 49.16,
+   "expert_slots": 8669
+  },
+  {
+   "test": "H_kv_format_128k",
+   "label": "--kv k8v4, 64k prompt",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 256,
+   "run": 1,
+   "prefill_tok_s": 959.83,
+   "expert_slots": 8669
+  },
+  {
+   "test": "H_kv_format_128k",
+   "label": "--kv q4_0",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 1,
+   "decode_tok_s": 49.74,
+   "expert_slots": 9148
+  },
+  {
+   "test": "H_kv_format_128k",
+   "label": "--kv q4_0",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "chat38",
+   "max_new": 256,
+   "run": 2,
+   "decode_tok_s": 49.21,
+   "expert_slots": 9148
+  },
+  {
+   "test": "H_kv_format_128k",
+   "label": "--kv q4_0, 64k prompt",
+   "binary": "ed6c7ea99 (perf/gr-iq-fast-decode)",
+   "env": {
+    "STRATA_GR_FAST": "1",
+    "STRATA_IQ_FAST": "1",
+    "STRATA_DF_BRANCH": "1"
+   },
+   "max_context": 131072,
+   "prompt": "rep64k",
+   "max_new": 256,
+   "run": 1,
+   "prefill_tok_s": 1008.07,
+   "expert_slots": 9148
+  }
+ ],
+ "note": "Compare runs only within one test block: blocks A-B were run in the morning on earlier binaries, C-H hours later on later binaries."
+}

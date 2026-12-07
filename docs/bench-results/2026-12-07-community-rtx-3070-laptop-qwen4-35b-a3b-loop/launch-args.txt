@@ -1,0 +1,18 @@
+# strata.exe (CLI generate). MODELS = the folder with the files; the runs change only
+# --tokens-file, --max-new, --max-context and --expert-profile, and the STRATA_* environment named in results.json.
+strata.exe --tokens-file PROMPT.txt --max-new 64
+  --pack MODELS/pack-GSQ-RCO-IQ3_XXS
+  --native MODELS/trunk40-GSQ-RCO-IQ3_XXS.gguf
+  --native-dense-gguf MODELS/trunk40-GSQ-RCO-IQ3_XXS.gguf
+  --ple-gguf MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
+  --expert-profile MODELS/expert-profile-40x256.bin
+  --expert-cache auto --prefill 4096 --vram-reserve-mib 256
+  --kv int8 --max-context 8192 --spec 2 --suffix-draft 0
+  --loop-adapter MODELS/loop-ckpt-best/ckpt_best.safetensors --loop-passes 3
+# --spec 2 without --mtp drafts nothing ("drafts accepted 0 of 0"): every round is one token.
+# MTP rows add: --mtp MODELS/mtp-rt and --spec 2|3|4.
+# No-loop rows drop --loop-adapter and --loop-passes.
+
+# The all-switches environment of the full-stack rows:
+STRATA_GR_FAST=1 STRATA_IQ_FAST=1 STRATA_DF_BRANCH=1 STRATA_VERIFY_HYBRID_FAST=1
+STRATA_PREFILL_GR_FAST=1 STRATA_LOOP_PREFILL_FAST=1

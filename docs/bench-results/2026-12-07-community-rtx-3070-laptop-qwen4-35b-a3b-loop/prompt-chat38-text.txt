@@ -1,0 +1,3 @@
+<|im_start|>user
+Write a Python function that parses a CSV file of orders, groups them by customer, and returns the top five customers by total spend. Explain each step.<|im_end|>
+<|im_start|>assistant
