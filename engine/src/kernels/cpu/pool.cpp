@@ -6,6 +6,9 @@
 #include "strata/kernels/cpu/numa_pool.hpp"
 #include "strata/kernels/cpu/cgroup_cpu.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
+#if defined(STRATA_HAVE_CPU_LUT4)
+#include "iq_lut4.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -865,6 +868,9 @@ void ExpertPool::diag(std::FILE* f) const {
 ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks)
     : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
+#if defined(STRATA_HAVE_CPU_LUT4)
+    (void) iq_lut4_enabled(); // Log the startup opt-in before workers start.
+#endif
     pinned_ = pin;
     layout_ = logical_cpu_layout();   // now, before anything pins the caller (Linux reads the calling thread's allowed CPUs)
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep

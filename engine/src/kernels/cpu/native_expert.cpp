@@ -16,6 +16,9 @@
 #include "strata/kernels/cpu/row_prefetch.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
+#if defined(STRATA_HAVE_CPU_LUT4)
+#include "iq_lut4.hpp"
+#endif
 
 // The weight types' dot products, the activation quantizers and the row geometry: the Strata quant layer (STRATA_OWN_CPU_QUANT, the default build, no
 // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
@@ -298,6 +301,26 @@ bool i8_cpu_avx512_supported(int gu_type, int d_type) noexcept {
 }
 
 namespace {
+#if defined(STRATA_HAVE_CPU_LUT4)
+bool lut4_legacy_dot(const Tr& dot) {
+#if defined(STRATA_OWN_CPU_QUANT)
+    return dot.k != nullptr && dot.k->isa == strata::quant::Isa::Avx2;
+#else
+    (void) dot;
+    return flavour_avx2() && !flavour_avx512();
+#endif
+}
+
+Lut4Arithmetic lut4_legacy_order(int type) {
+#if defined(STRATA_OWN_CPU_QUANT)
+    if (type == 18) return Lut4Arithmetic::QuantIq3xxs;
+#else
+    (void) type;
+#endif
+    return Lut4Arithmetic::Reference;
+}
+#endif
+
 // BW-4 (0.2.17): the AVX-512 VNNI rows of UD-Q4_K_XL's Q4_K gate/up and Q5_1 / Q8_0 down (kq_avx512.cpp) are the AVX2 contract's one-token dot bit for bit.  They are
 // checked once per type against this build's dot (the quant layer's, or ggml-cpu's) on synthetic blocks - odd and even block counts, 1 to 13 tokens, the SwiGLU of the gate/up
 // rows included - and a mismatch sends the type back to the per-token dot (slower, never different).  STRATA_NO_KQ512=1 never takes them.
@@ -652,6 +675,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22)) {
         static std::once_flag announced;
         std::call_once(announced, [] { std::fprintf(stderr, "strata ab: GATE=STRATA_CPU_IQ_ALL_EXACT1 active=1\n"); });
+#if defined(STRATA_HAVE_CPU_LUT4)
+        if (f.lut4.source && iq_lut4_gu(f, act, nt, ff, r0, r1, Lut4Arithmetic::Reference)) return;
+#endif
         iq256_gu_rows_exact_one(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
         return;
     }
@@ -761,6 +787,9 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
                 return;
             }
             if (avx2 && iq256_supported(f.gu_type)) {
+#if defined(STRATA_HAVE_CPU_LUT4)
+                if (f.lut4.source && iq_lut4_gu(f, act, nt, ff, r0, r1, Lut4Arithmetic::Grouped)) return;
+#endif
                 iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
                 return;
             }
@@ -828,6 +857,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             }
         }
     }
+#endif
+#if defined(STRATA_HAVE_CPU_LUT4)
+    if (f.lut4.source && f.tail_off == 0 && r < r1 && iq_lut4_supported(f.gu_type) && lut4_legacy_dot(dot) &&
+        iq_lut4_gu(f, act, nt, ff, r, r1, lut4_legacy_order(f.gu_type))) return;
 #endif
     for (; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t) r * f.gu_row;
@@ -951,6 +984,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
             }
         }
     }
+#endif
+#if defined(STRATA_HAVE_CPU_LUT4)
+    if (f.lut4.source && f.tail_off == 0 && r < r1 && iq_lut4_supported(f.d_type) && lut4_legacy_dot(dot) &&
+        iq_lut4_down(f, hq, nt, out, r, r1, lut4_legacy_order(f.d_type))) return;
 #endif
     for (; r < r1; ++r) {
         const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;

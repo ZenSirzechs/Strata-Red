@@ -9,7 +9,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "strata/core/geometry.hpp"
 
@@ -33,6 +36,16 @@ inline constexpr size_t kNativeHBytes =
 /// Arithmetic fixed for one pool batch. WindowInvariant preserves the legacy singleton result at every width.
 enum class NativeArithmetic { Default, WindowInvariant };
 
+/// Optional job identity for CPU shadows. A source ID covers one opening of an immutable model.
+struct IqLut4Key {
+    uint64_t source = 0;
+    int64_t layer = 0, expert = 0;
+};
+inline bool iq_lut4_supported(int type) { return type == 18 || type == 21; }
+#if defined(STRATA_HAVE_CPU_LUT4)
+uint64_t iq_lut4_new_source();
+#endif
+
 /// One layer's native expert geometry.
 struct NativeFmt {
     int gu_type = -1, d_type = -1;      ///< ggml types of gate/up and of down
@@ -54,6 +67,7 @@ struct NativeFmt {
     int layer = -1;                     ///< the layer this format belongs to (set by expert_layout_load; STRATA_ACT_DUMP only)
     const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
     const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
+    IqLut4Key lut4;                     ///< set only on per-job copies, since even the same buffer can hold different experts
 };
 constexpr int kNvfp4Type = 40;
 constexpr size_t kNvfp4Tail = 16;
@@ -62,6 +76,12 @@ constexpr size_t kNvfp4Tail = 16;
 bool native_experts_available() noexcept;
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
+
+// Read canonical expert bytes from immutable storage. The worker owns its scratch buffer.
+using IqLut4Reader = std::function<const uint8_t*(int64_t, int64_t, std::vector<uint8_t>&)>;
+void iq_lut4_start_source(uint64_t source, int64_t n_expert, const std::vector<NativeFmt>& formats,
+                          const std::vector<std::pair<int32_t, int32_t>>& ranked_cpu, IqLut4Reader reader);
+void iq_lut4_stop_source(uint64_t source);
 
 /// x (n_embd floats) -> the gate/up activation (act_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);
