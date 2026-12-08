@@ -149,4 +149,25 @@ Where the doorbell graph lost time (nsys, 64 tokens, 8K context, all experts res
   Greedy output matched the default for the first ~40 tokens, then took a different near-tie token. The 8-token window rounds differently from the 2-token one.
 - **Expert swapping at 110K context** (looped decode, 1,024 tokens, the 262K config; traced with the new `STRATA_TRACE_SWAPS=FILE`): the K/V took 1,527 slots, so 8,184 of 10,240 experts were in VRAM, and 0.08 experts per layer step ran on the CPU. 435 experts were swapped in over 1,024 tokens. None was evicted again and none came in twice. 107 evicted experts came back a median of ~130 tokens later, which is drift, not ping-pong. With the swap tier off (`--adapt-swaps 0`) the CPU experts doubled (0.09 → 0.15 per layer step), but decode was the same (`49.1` vs `48.8 tok/s`). At this hit rate the swap tier neither helps nor hurts.
 - **CPU expert threads under heavy offload** (expert cache cut to 3,000 slots, `--pcie-frac 0`, 2.1 CPU experts per layer step, looped decode): `--pool-workers 1 / 3 / 7 / 14` give `28.2 / 36.7 / 44.1 / 39.0 tok/s`, with CPU time per token of `18.7 / 10.2 / 5.8 / 6.5 ms`. Seven workers read the expert weights at about 30 GB/s; that figure is estimated from an average blob of about 1.2 MB. A plain AVX2 read test on this laptop peaks at `44.4 GB/s` with 4 threads and settles at about `40 GB/s` with 8–16. One worker is compute-bound (about 10 GB/s against `27.8 GB/s` for a plain single-thread read). Seven workers, one per physical core, are close to the memory ceiling. The SMT siblings (14 workers) are slower.
-- **RAM copy of the experts:** all 10,240 experts stay in pinned RAM. VRAM holds copies, and `release()` does nothing on Windows.
+- **RAM copy of the experts:** all 10,240 experts stay in pinned RAM.
+
+## 8. Ported Switches, Measured (2026-12-09)
+
+Base: the 262K config with `STRATA_VERIFY_DEVICE_HITS=1 STRATA_VERIFY_HITS_SKIP=1 STRATA_VERIFY_HITS_SHARED_AUX=1 --pcie-frac 0`, on AC power. A video call and YouTube were running on the iGPU, so differences of about 1–2 tok/s at long context are within noise. "Output" compares the md5 of the greedy tokens against the base run of the same group.
+
+| Switch (source) | Where | Result | Output | Verdict |
+|---|---|---:|---|---|
+| `STRATA_ATTN_PF=1` (mainline #8778) | decode 256 tok / 110K | `59.13 → 59.90` / `50.9 → 51.45 tok/s` | identical (short) | keep, small |
+| `STRATA_KV_ELASTIC_IDX=1` (ours) | startup slots / decode | 9,711 → **10,146 slots**; `59.5 → 60.0`, `50.9 → 51.6 tok/s` at 110K; growth to 110K OK | different (more experts on the GPU) | keep; 94 slots short of all-resident |
+| both | 262K short / 110K | `59.99` / `51.27 tok/s` | — | keep |
+| `STRATA_HC_Q8_UP32=1` (#8778) | decode | `56.39 tok/s` (−4.6%) | different | reject |
+| `STRATA_GR_DOWN_NOSPILL=1` (#8832) | decode (T=1) | `59.12` (no change) | identical | only for multi-token windows |
+| `STRATA_PROMPT_ATTN_G8=1` (fork 0f6ab716d, reimplemented) | 32K prefill | `2,000–2,058 → 2,100 tok/s` | identical | keep, small |
+| `STRATA_UC_SWZ=1` (#8778) | 32K prefill | `→ 2,124 tok/s` | identical | keep, small |
+| `STRATA_I8_MMA=1` (#8778) | 32K prefill | `2,086 tok/s` | different | skip |
+| #8804 defaults (`PF_HC_REGION`, `PF_FUSE_COMBINE_WRITE`, `PF_FUSE_INJECT`) | 32K prefill | on `2,000–2,058`, off `2,033–2,049` | output changes on/off (repeated) | reverted |
+| `STRATA_Q8_HOIST` / `STRATA_Q8_V70` / `STRATA_MMVQ_IL_86Q` / `STRATA_GR_DOWN_NOSPILL` with `STRATA_PROMPT_WIDE=1` | server, fresh ~55-token prompt | `0.34–0.39 s` / `0.49–0.54 s` for every variant | — | no gain for prompt reads |
+
+- **Reproducibility:** at 110K context two identical base runs gave different greedy tokens (same speed, `50.90` vs `50.96 tok/s`). The same held for two identical server runs. Which experts run on the CPU or the GPU changes with timing (adaptive tier, elastic K/V), and the two round differently. Short bench runs at 262K stay reproducible (`d_base` = `d_base2`). Check parity with short bench runs only.
+- **LoRA fixes** (fork PR #16, 709d298dd, PR #13, PR #8, PR #7) only change checkpoints with `lora_rank > 0`. Ours has rank 0; it loads and runs as before.
+- **ManifoldKV** (mainline #8855) is staged on branch `stage/pr8855-manifoldkv` and not built or measured yet. VRAM holds copies, and `release()` does nothing on Windows.

@@ -12709,6 +12709,9 @@ int main(int argc, char** argv) {
         if (!kvg.on) return;
         kvg.top_init = kvg.top = kvg.lo = top;
         kvg.cells = strata::core::qsa_kv_elastic_cells();
+        if (const uint64_t idx_bytes = strata::core::qsa_kv_elastic_idx_mapped_bytes(); idx_bytes > 0)
+            std::fprintf(stderr, "strata generate: elastic pooled index: %.2f MiB mapped for %lld live cells\n",
+                         (double) idx_bytes / 1048576.0, (long long) kvg.cells);
         if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
         if (!kvg.from_cache) return;
         if (kvg.can_retreat && top_cap > top)

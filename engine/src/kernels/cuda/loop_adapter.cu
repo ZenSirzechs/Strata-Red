@@ -1,7 +1,9 @@
 // src/kernels/cuda/loop_adapter.cu - Looped Qwen3.8-Flash-Next (qwen4_exp) safetensors loader & CUDA kernels.
 #include "strata/kernels/loop_adapter.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -10,8 +12,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -24,8 +28,21 @@ namespace {
 constexpr int kChunkTok = 256;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
-constexpr int kCublasMinTok = 8;
+// cuBLAS only past the widest verify window: a window takes the per-row kernels at every width, so a row's bits do
+// not depend on how many drafts share it, and a LoRA call on a side stream never rebinds the handle's stream.
+// (The delta_rms_match entry and mixer calls always use cuBLAS.)
+constexpr int kCublasMinTok = kVerifyLongT + 1;
 constexpr float kRmsEps = 1e-6f;
+
+// A cublasSgemm with a bad leading dimension returns an error and leaves its output alone, so the reply degrades
+// silently. Report the first few failures with the call's name.
+inline void ck_sgemm(cublasStatus_t status, const char* what) {
+    static int printed = 0;
+    if (status != CUBLAS_STATUS_SUCCESS && printed < 8) {
+        ++printed;
+        std::fprintf(stderr, "strata loop adapter: cublasSgemm %s failed, status %d\n", what, (int) status);
+    }
+}
 
 struct HostTensor {
     std::vector<int64_t> shape;
@@ -221,6 +238,19 @@ int clamp_slot(int idx, int n_slots, int max_slot) {
     int cap = n_slots - 1;
     if (max_slot >= 0) cap = std::min(cap, max_slot);
     return std::max(0, std::min(idx, cap));
+}
+
+// Row count of per-pass slot tables (pass, rem), all [n_slots, ...] holding width values a slot; 0 when the shapes differ, because the fold
+// indexes every table with the first one's slots.
+int slot_rows(int64_t width, std::initializer_list<const HostTensor*> tables) {
+    const HostTensor* t0 = *tables.begin();
+    int64_t w = 1;
+    for (size_t i = 1; i < t0->shape.size(); ++i) w *= t0->shape[i];   // [n_slots, width] or [n_slots, hc, n_embd]
+    if (t0->shape.size() < 2 || t0->shape[0] < 1 || w != width) return 0;
+    for (const HostTensor* t : tables) {
+        if (t->shape != t0->shape) return 0;
+    }
+    return (int) t0->shape[0];
 }
 
 struct WorkspaceEntryDev {
@@ -866,9 +896,47 @@ const char* target_suffix(LoopTarget t) {
     }
 }
 
+// The adapters are trained on the Hugging Face checkpoint, where a GDN layer's value heads sit grouped by key head
+// (value head v reads key head v / R, R = HV / HK). The GGUF converter tiles them instead, and the GDN kernels pair
+// value head t with key head t % HK (docs/GDN_CONTRACT.md): GGUF slot t = (v % R) * HK + v / R holds HF head v. So
+// the LoRAs that touch value heads are permuted the same way at upload: the rows of qkv's V block, of z, a and b,
+// and the input columns of out. QSA, router and shared-expert LoRAs are untouched. A checkpoint with no GDN LoRA
+// (lora_rank 0) never gets here. STRATA_LOOP_VHEAD_ORDER=asis keeps the checkpoint's order, for A/B checks.
+bool vhead_tile_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_LOOP_VHEAD_ORDER");
+        return !(e != nullptr && std::strcmp(e, "asis") == 0);
+    }();
+    return on;
+}
+
+// Moves value-head blocks of a row-major [rows, cols] matrix from HF to GGUF order: dv rows per head from row row0
+// (by_rows), or dv columns per head from column 0.
+void vhead_reorder(std::vector<float>& m, int64_t rows, int64_t cols, bool by_rows, int64_t row0, int64_t hk,
+                   int64_t hv, int64_t dv) {
+    if (hk <= 0 || hv <= hk || hv % hk != 0 || dv <= 0) return;
+    const int64_t R = hv / hk;
+    const std::vector<float> src = m;
+    for (int64_t v = 0; v < hv; ++v) {
+        const int64_t t = (v % R) * hk + v / R;
+        if (by_rows) {
+            for (int64_t d = 0; d < dv; ++d)
+                std::copy_n(src.begin() + (row0 + v * dv + d) * cols, cols, m.begin() + (row0 + t * dv + d) * cols);
+        } else {
+            for (int64_t r = 0; r < rows; ++r)
+                std::copy_n(src.begin() + r * cols + v * dv, dv, m.begin() + r * cols + t * dv);
+        }
+    }
+}
+
+bool is_gdn_target(LoopTarget t) {
+    return t == LoopTarget::kGdnQkv || t == LoopTarget::kGdnZ || t == LoopTarget::kGdnA || t == LoopTarget::kGdnB ||
+           t == LoopTarget::kGdnOut;
+}
+
 bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTensor>& tensors,
-                        const std::string& pfx, float lora_alpha, int p_idx, int rem_idx, bool per_pass, int max_slot,
-                        LoopLoraPair& dst, std::string& err) {
+                        const std::string& pfx, LoopTarget target, float lora_alpha, int p_idx, int rem_idx,
+                        bool per_pass, int max_slot, LoopLoraPair& dst, std::string& err) {
     auto ita = tensors.find(pfx + ".lora_a");
     auto itb = tensors.find(pfx + ".lora_b");
     if (ita == tensors.end() || itb == tensors.end()) return true;  // absent is normal (e.g. GDN vs QSA)
@@ -890,9 +958,12 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
     if (per_pass && p_idx >= 0 && rem_idx >= 0) {
         auto itp = tensors.find(pfx + ".pass_delta");
         auto itr = tensors.find(pfx + ".rem_delta");
-        if (itp != tensors.end() && itr != tensors.end() && itp->second.shape.size() == 2 &&
-            itp->second.shape[1] == rank) {
-            const int ns = (int) itp->second.shape[0];
+        if (itp != tensors.end() && itr != tensors.end()) {
+            const int ns = slot_rows(rank, {&itp->second, &itr->second});
+            if (ns == 0) {
+                err = "loop_adapter: " + pfx + ".pass_delta / .rem_delta must both be [n_slots, rank]";
+                return false;
+            }
             const int pi = clamp_slot(p_idx, ns, max_slot);
             const int ri = clamp_slot(rem_idx, ns, max_slot);
             for (int r = 0; r < rank; ++r) {
@@ -908,7 +979,33 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
                 tb.data[(size_t) o * (size_t) rank + (size_t) r] * (gate[(size_t) r] * scale);
         }
     }
-    dst.a = st.upload_f32(ta.data, err);
+    std::vector<float> a_ord;  // out's A with its input columns in GGUF value-head order
+    if (vhead_tile_on() && is_gdn_target(target)) {
+        const core::ModelGeometry& g = core::kCompiledGeometry;
+        const int64_t HK = g.ssm_k_heads, HV = g.ssm_v_heads, DV = g.ssm_value_dim / g.ssm_v_heads;
+        const int64_t KD = g.ssm_k_heads * g.ssm_state_size;  // q and k blocks of qkv are key heads: untouched
+        const int64_t want = target == LoopTarget::kGdnQkv ? 2 * KD + HV * DV
+                           : target == LoopTarget::kGdnA || target == LoopTarget::kGdnB ? HV
+                                                                                       : HV * DV;
+        const int64_t got = target == LoopTarget::kGdnOut ? in_dim : out_dim;
+        if (got != want) {
+            err = "loop_adapter: " + pfx + " has " + std::to_string(got) + " value-head channels, the model has " +
+                  std::to_string(want);
+            return false;
+        }
+        switch (target) {
+            case LoopTarget::kGdnQkv: vhead_reorder(b_eff, out_dim, rank, true, 2 * KD, HK, HV, DV); break;
+            case LoopTarget::kGdnZ: vhead_reorder(b_eff, out_dim, rank, true, 0, HK, HV, DV); break;
+            case LoopTarget::kGdnA:
+            case LoopTarget::kGdnB: vhead_reorder(b_eff, out_dim, rank, true, 0, HK, HV, 1); break;
+            case LoopTarget::kGdnOut:
+                a_ord = ta.data;
+                vhead_reorder(a_ord, rank, in_dim, false, 0, HK, HV, DV);
+                break;
+            default: break;
+        }
+    }
+    dst.a = st.upload_f32(a_ord.empty() ? ta.data : a_ord, err);
     if (!dst.a) return false;
     dst.b_eff = st.upload_f32(b_eff, err);
     if (!dst.b_eff) return false;
@@ -1096,7 +1193,13 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             std::vector<float> gm = gmb->data;
             if (per_pass_cond && it_gsp != tensors.end() && it_gsr != tensors.end() && it_gmp != tensors.end() &&
                 it_gmr != tensors.end()) {
-                const int nsl = (int) it_gsp->second.shape[0];
+                const int nsl = slot_rows(cfg.hc_dim, {&it_gsp->second, &it_gsr->second, &it_gmp->second,
+                                                       &it_gmr->second});
+                if (nsl == 0) {
+                    err = "loop_adapter: workspace_entry.g_{state,mix}_{pass,rem} must all be [n_slots, hc_dim]";
+                    st.reset();
+                    return false;
+                }
                 const int pi = clamp_slot(p_idx, nsl, max_slot);
                 const int ri = clamp_slot(rem_idx, nsl, max_slot);
                 for (int64_t j = 0; j < cfg.hc_dim; ++j) {
@@ -1159,7 +1262,13 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             std::vector<float> dv = dk->data;
             if (per_pass_cond && it_gp != tensors.end() && it_gr != tensors.end() && it_dp != tensors.end() &&
                 it_dr != tensors.end()) {
-                const int nsl = (int) it_gp->second.shape[0];
+                const int nsl = slot_rows(cfg.hc_dim, {&it_gp->second, &it_gr->second, &it_dp->second,
+                                                       &it_dr->second});
+                if (nsl == 0) {
+                    err = "loop_adapter: " + pfx + "{gamma,dkappa}_{pass,rem} must all be [n_slots, hc_dim]";
+                    st.reset();
+                    return false;
+                }
                 const int pi = clamp_slot(p_idx, nsl, max_slot);
                 const int ri = clamp_slot(rem_idx, nsl, max_slot);
                 for (int64_t j = 0; j < cfg.hc_dim; ++j) {
@@ -1192,7 +1301,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
                 LoopLoraPair& dst =
                     st.core_loras[((size_t) p_idx * (size_t) core_len + (size_t) i) * n_tgt + (size_t) t];
-                if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, p_idx,
+                if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), (LoopTarget) t, cfg.lora_alpha, p_idx,
                                         rem_idx, per_pass_cond, max_slot, dst, err)) {
                     st.reset();
                     return false;
@@ -1213,7 +1322,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         const std::string cpfx = "coda." + std::to_string(j) + ".";
         for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
             LoopLoraPair& dst = st.coda_loras[(size_t) j * n_tgt + (size_t) t];
-            if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, -1, -1, false,
+            if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), (LoopTarget) t, cfg.lora_alpha, -1, -1, false,
                                     max_slot, dst, err)) {
                 st.reset();
                 return false;
@@ -1689,13 +1798,13 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
             a_ptr, st.we.norm_a_w, st.d_ws_na, st.d_ws_rms, n_embd, hc, kRmsEps);
         if (use_blas) {
             // entry_a is [rank, 2*hc_dim] row-major; split into A_left and A_right with lda = 2*hc_dim
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a, 2 * hc_dim,
-                        st.d_ws_ns, hc_dim, &zero, st.d_lora_tmp, rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a + hc_dim, 2 * hc_dim,
-                        st.d_ws_na, hc_dim, &one, st.d_lora_tmp, rank);
+            ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a, 2 * hc_dim,
+                        st.d_ws_ns, hc_dim, &zero, st.d_lora_tmp, rank), "loop_workspace_entry #1");
+            ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a + hc_dim, 2 * hc_dim,
+                        st.d_ws_na, hc_dim, &one, st.d_lora_tmp, rank), "loop_workspace_entry #2");
             // Reuse st.d_ws_na as delta [nt, hc_dim] = tmp @ entry_b^T
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, st.we.entry_b, rank, st.d_lora_tmp,
-                        rank, &zero, st.d_ws_na, hc_dim);
+            ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, st.we.entry_b, rank, st.d_lora_tmp,
+                        rank, &zero, st.d_ws_na, hc_dim), "loop_workspace_entry #3");
             if (la.delta_rms_match) {
                 delta_rms_match_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
                     st.d_ws_na, nullptr, st.d_ws_rms, n_embd, hc, kRmsEps);
@@ -1742,11 +1851,11 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
             float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
             dual_mix_norm_kernel<<<(unsigned) nt, 256, 0, cs>>>(x_ptr, mp_ptr, mx.norm_w, st.d_ws_ns, hc_dim, kRmsEps);
             if (use_blas) {
-                cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, mx.mix_a, hc_dim, st.d_ws_ns,
-                            hc_dim, &zero, st.d_lora_tmp, rank);
+                ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, mx.mix_a, hc_dim, st.d_ws_ns,
+                            hc_dim, &zero, st.d_lora_tmp, rank), "loop_cross_pass_mixer #1");
                 silu_inplace_kernel<<<(unsigned) ((nt * rank + 255) / 256), 256, 0, cs>>>(st.d_lora_tmp, nt * rank);
-                cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp,
-                            rank, &zero, st.d_ws_na, hc_dim);
+                ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp,
+                            rank, &zero, st.d_ws_na, hc_dim), "loop_cross_pass_mixer #2");
                 mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                     x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
             } else {
@@ -1770,10 +1879,10 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
         grouped_rmsnorm_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
             mp_ptr, mx.norm_w, st.d_ws_ns, nullptr, n_embd, hc, kRmsEps);
         if (use_blas) {
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, mx.mix_a, hc_dim, st.d_ws_ns,
-                        hc_dim, &zero, st.d_lora_tmp, rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp, rank,
-                        &zero, st.d_ws_na, hc_dim);
+            ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, mx.mix_a, hc_dim, st.d_ws_ns,
+                        hc_dim, &zero, st.d_lora_tmp, rank), "loop_cross_pass_mixer #3");
+            ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank, st.d_lora_tmp, rank,
+                        &zero, st.d_ws_na, hc_dim), "loop_cross_pass_mixer #4");
             if (la.delta_rms_match) {
                 delta_rms_match_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
                     st.d_ws_na, x_ptr, nullptr, n_embd, hc, kRmsEps);
@@ -1809,10 +1918,10 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
         const float* xp = x + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim, xp, x_ld,
-                        &zero, tmp, lp->rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
-                        lp->rank, &one, yp, y_ld);
+            ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim, xp, x_ld,
+                        &zero, tmp, lp->rank), "loop_lora_add #1");
+            ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
+                        lp->rank, &one, yp, y_ld), "loop_lora_add #2");
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
@@ -1844,10 +1953,10 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
             const size_t total = (size_t) nt * (size_t) lp->in_dim;
             f16_to_f32_rows_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, cs>>>(xp, x_ld, st.d_f16_tmp,
                                                                                      lp->in_dim, nt);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim,
-                        st.d_f16_tmp, lp->in_dim, &zero, tmp, lp->rank);
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
-                        lp->rank, &one, yp, y_ld);
+            ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim,
+                        st.d_f16_tmp, lp->in_dim, &zero, tmp, lp->rank), "loop_lora_add_f16 #1");
+            ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
+                        lp->rank, &one, yp, y_ld), "loop_lora_add_f16 #2");
         } else {
             lora_proj_a_f16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
@@ -1881,8 +1990,8 @@ void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass,
         const float* xp = x + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas)
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim, xp, x_ld,
-                        &zero, tmp, lp->rank);
+            ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim, xp, x_ld,
+                        &zero, tmp, lp->rank), "loop_lora_add_gated #1");
         else
             lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
                                                                                              lp->in_dim, lp->rank);
@@ -1890,8 +1999,8 @@ void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass,
             scale_rows_flag_kernel<<<(unsigned) ((nt * lp->rank + 255) / 256), 256, 0, cs>>>(tmp, lp->rank, nt,
                                                                                              flag + t0, cd);
         if (use_blas)
-            cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
-                        lp->rank, &one, yp, y_ld);
+            ck_sgemm(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
+                        lp->rank, &one, yp, y_ld), "loop_lora_add_gated #2");
         else
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
