@@ -385,7 +385,18 @@ __global__ void lora_proj_a_f32_kernel(const float* __restrict__ x, int x_ld, co
     const float* xr = x + (size_t) t * (size_t) x_ld;
     const float* ar = a + (size_t) r * (size_t) in_dim;
     float sum = 0.0f;
-    for (int k = tid; k < in_dim; k += blockDim.x) sum += xr[k] * ar[k];
+    if ((in_dim & 3) == 0 && (((uintptr_t) xr | (uintptr_t) ar) & 15u) == 0) {
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const float4* a4 = reinterpret_cast<const float4*>(ar);
+        const int n4 = in_dim >> 2;
+        for (int k = tid; k < n4; k += blockDim.x) {
+            const float4 xv = x4[k];
+            const float4 av = a4[k];
+            sum += xv.x * av.x + xv.y * av.y + xv.z * av.z + xv.w * av.w;
+        }
+    } else {
+        for (int k = tid; k < in_dim; k += blockDim.x) sum += xr[k] * ar[k];
+    }
     __shared__ float smem[8];
     const int lane = tid & 31, warp = tid >> 5;
     sum = warp_sum_f(sum);
@@ -455,11 +466,30 @@ __global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const floa
                                        float* __restrict__ y, int y_ld, int out_dim, int rank) {
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
-    if (o >= out_dim) return;
     const float* tr = tmp + (size_t) t * (size_t) rank;
+    __shared__ float s_tmp[128];
+    if (rank <= 128) {
+        for (int r = threadIdx.x; r < rank; r += blockDim.x) s_tmp[r] = tr[r];
+        __syncthreads();
+    }
+    if (o >= out_dim) return;
+    const float* tsrc = (rank <= 128) ? s_tmp : tr;
     const float* br = b_eff + (size_t) o * (size_t) rank;
     float acc = 0.0f;
-    for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
+    if ((rank & 3) == 0 && (((uintptr_t) br) & 15u) == 0) {
+        const float4* b4 = reinterpret_cast<const float4*>(br);
+        const int r4 = rank >> 2;
+        for (int i = 0; i < r4; ++i) {
+            const float4 bv = b4[i];
+            const int r = i << 2;
+            acc += tsrc[r + 0] * bv.x;
+            acc += tsrc[r + 1] * bv.y;
+            acc += tsrc[r + 2] * bv.z;
+            acc += tsrc[r + 3] * bv.w;
+        }
+    } else {
+        for (int r = 0; r < rank; ++r) acc += tsrc[r] * br[r];
+    }
     y[(size_t) t * (size_t) y_ld + (size_t) o] += acc;
 }
 
