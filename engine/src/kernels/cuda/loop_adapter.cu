@@ -537,87 +537,6 @@ __global__ void mixer_combine_kernel(const float* __restrict__ x, const float* _
     R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta;
 }
 
-// Fused CrossPassMixer B-projection + per-stream delta_rms_match + combine for small n_tok (avoids M=1 cuBLAS SGEMM):
-//   delta[t, c, i] = sum_r tmp[t, r] * mix_b[j, r]
-//   delta[t, c, :] *= rms(x[t, c, :]) / rms(delta[t, c, :])
-//   R_out[t, j] = x[t, j] + dk_eff[j] * x[t, j] + g_eff[j] * delta[t, j]
-// Launch: grid(hc, n_tok), block(256); requires n_embd <= 4096 && rank <= 128.
-__global__ void mixer_delta_rms_combine_kernel(const float* __restrict__ x, const float* __restrict__ tmp,
-                                               const float* __restrict__ mix_b, const float* __restrict__ g_eff,
-                                               const float* __restrict__ dk_eff, float* __restrict__ R_out,
-                                               int n_embd, int hc, int rank, float eps) {
-    const int c = blockIdx.x;
-    const int t = blockIdx.y;
-    const int tid = threadIdx.x;
-    const size_t base = ((size_t) t * (size_t) hc + (size_t) c) * (size_t) n_embd;
-    const size_t wbase = (size_t) c * (size_t) n_embd;
-    const float* tr = tmp + (size_t) t * (size_t) rank;
-    __shared__ float s_tmp[128];
-    for (int r = tid; r < rank; r += blockDim.x) s_tmp[r] = tr[r];
-    __syncthreads();
-
-    float dv[16];
-    float xv[16];
-    float dsum = 0.0f;
-    float rsum = 0.0f;
-    const bool b_vec4 = (rank & 3) == 0 && (((uintptr_t) mix_b) & 15u) == 0;
-    int slot = 0;
-    for (int i = tid; i < n_embd; i += blockDim.x, ++slot) {
-        const float* br = mix_b + (wbase + (size_t) i) * (size_t) rank;
-        float acc = 0.0f;
-        if (b_vec4) {
-            const float4* b4 = reinterpret_cast<const float4*>(br);
-            const int r4 = rank >> 2;
-            for (int k = 0; k < r4; ++k) {
-                const float4 bv = b4[k];
-                const int r = k << 2;
-                acc += s_tmp[r + 0] * bv.x;
-                acc += s_tmp[r + 1] * bv.y;
-                acc += s_tmp[r + 2] * bv.z;
-                acc += s_tmp[r + 3] * bv.w;
-            }
-        } else {
-            for (int r = 0; r < rank; ++r) acc += s_tmp[r] * br[r];
-        }
-        const float xval = x[base + (size_t) i];
-        dv[slot] = acc;
-        xv[slot] = xval;
-        dsum += acc * acc;
-        rsum += xval * xval;
-    }
-
-    __shared__ float smem_d[8];
-    __shared__ float smem_r[8];
-    const int lane = tid & 31, warp = tid >> 5;
-    dsum = warp_sum_f(dsum);
-    rsum = warp_sum_f(rsum);
-    if (lane == 0) {
-        smem_d[warp] = dsum;
-        smem_r[warp] = rsum;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        float dtot = (tid < (int) (blockDim.x >> 5)) ? smem_d[tid] : 0.0f;
-        float rtot = (tid < (int) (blockDim.x >> 5)) ? smem_r[tid] : 0.0f;
-        dtot = warp_sum_f(dtot);
-        rtot = warp_sum_f(rtot);
-        if (tid == 0) {
-            const float d_rms = sqrtf(dtot / (float) n_embd + eps);
-            const float r_rms = sqrtf(rtot / (float) n_embd + eps);
-            smem_d[0] = r_rms / d_rms;
-        }
-    }
-    __syncthreads();
-    const float scale = smem_d[0];
-    slot = 0;
-    for (int i = tid; i < n_embd; i += blockDim.x, ++slot) {
-        const size_t j = wbase + (size_t) i;
-        const float xval = xv[slot];
-        const float dval = dv[slot] * scale;
-        R_out[base + (size_t) i] = xval + dk_eff[j] * xval + g_eff[j] * dval;
-    }
-}
-
 // Elementwise FP16 -> FP32 row pack for cuBLAS prefill LoRA path
 __global__ void f16_to_f32_rows_kernel(const uint16_t* __restrict__ src, int src_ld, float* __restrict__ dst,
                                        int cols, int rows) {
@@ -1677,9 +1596,7 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;
     const int rank = la.entry_rank;
-    const bool use_blas =
-        ((n_tok >= kCublasMinTok || (la.delta_rms_match && (n_embd > 4096 || rank > 128 || la.dual_coda))) &&
-         st.blas != nullptr);
+    const bool use_blas = ((n_tok >= kCublasMinTok || la.delta_rms_match) && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
@@ -1735,9 +1652,7 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     const int n_embd = (int) la.n_embd;
     const int hc = (int) la.hc;
     const int rank = la.mixer_rank;
-    const bool use_blas =
-        ((n_tok >= kCublasMinTok || (la.delta_rms_match && (n_embd > 4096 || rank > 128 || la.dual_coda))) &&
-         st.blas != nullptr);
+    const bool use_blas = ((n_tok >= kCublasMinTok || la.delta_rms_match) && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
@@ -1791,15 +1706,9 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
                 st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
-            if (la.delta_rms_match) {
-                mixer_delta_rms_combine_kernel<<<dim3((unsigned) hc, (unsigned) nt), 256, 0, cs>>>(
-                    x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
-                    n_embd, hc, rank, kRmsEps);
-            } else {
-                mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
-                    x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
-                    hc_dim, rank);
-            }
+            mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
+                x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
+                hc_dim, rank);
         }
     }
 }
