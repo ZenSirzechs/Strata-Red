@@ -5072,7 +5072,6 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     }
 #endif
     if (tc_mode >= 1 && (LR % 32 == 0) && ((Q8_KC / 32) % 2 == 0) && ((LR / 32) % 2 == 0)) {
-        static const bool up_pf = [] { const char* v = std::getenv("STRATA_HC_SMALL_UPPF"); return v == nullptr || std::atoi(v) != 0; }();
 #if !defined(__HIPCC__) && defined(STRATA_Q4_OPT)
         // STRATA_GR_FAST=1 opts in to the q4_lite sm_86 single-token Q8_0 kernels.
         if constexpr (T == 1 && N == 2048 && HC == 4 && LR == 256) {
@@ -5081,7 +5080,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
                 return v != nullptr && std::strcmp(v, "1") == 0;
             }();
             const FusedGrArgs& a = m.a[0];
-            if (fast && tc_mode == 1 && up_pf && hc_small_on() && (a.q8_inject || !a.w_inject) &&
+            if (fast && tc_mode == 1 && (a.q8_inject || !a.w_inject) &&
                 ((reinterpret_cast<uintptr_t>(a.q8_down) | reinterpret_cast<uintptr_t>(a.q8_up) |
                   reinterpret_cast<uintptr_t>(a.q8_inject)) & 15u) == 0) {
                 if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
@@ -5100,11 +5099,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
             launch_down_fast_pfs<T>(m, part, ssg, st);
         }
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-        bool up_done = false;
-        if constexpr (T <= 3) {
-            if (up_pf && hc_small_on()) { gr_up_q8_tc_pf_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg); up_done = true; }
-        }
-        if (!up_done) gr_up_q8_tc_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+        gr_up_q8_tc_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
         return;
     }
     // Default on sm_80+ CUDA: exact-FP32 gr_down_q8_fast<T, 4, true> (fastest at T=1..8) + BF16 Tensor Core

@@ -238,8 +238,10 @@ ActSet& unpack_all(const void* const* act, int n, int nt) {
 void rows_on(TqIsa isa, int kb, const int16_t* tab, const uint8_t* w, size_t row_bytes, int n,
              const tq_detail::TqAct* const* a, int nt, float* const* out, int r0, int r1) {
     switch (isa) {
-#if defined(STRATA_TQ_X86)
+#if defined(STRATA_TQ_X86) && !defined(STRATA_TIER_NO_AVX512)
         case TqIsa::avx512: tq_detail::tq_rows_avx512(kb, tab, w, row_bytes, n, a, nt, out, r0, r1); break;
+#endif
+#if defined(STRATA_TQ_X86) && !defined(STRATA_TIER_NO_AVX2)
         case TqIsa::avx2: tq_detail::tq_rows_avx2(kb, tab, w, row_bytes, n, a, nt, out, r0, r1); break;
 #endif
         default: tq_detail::tq_rows_scalar(kb, tab, w, row_bytes, n, a, nt, out, r0, r1); break;
@@ -250,7 +252,7 @@ void rows_on(TqIsa isa, int kb, const int16_t* tab, const uint8_t* w, size_t row
 // x86 units (arm64: the Metal build), the scalar one.
 void rows_pair_on(TqIsa isa, int kb, const uint8_t* w, size_t row_bytes, int n, const tq_detail::TqAct* const* a, int nt,
                   float* const* out, int r0, int r1) {
-#if defined(STRATA_TQ_X86)
+#if defined(STRATA_TQ_X86) && !defined(STRATA_TIER_NO_AVX2)
     if (isa != TqIsa::scalar) {
         tq_detail::tq_rows_avx2_tqp(kb, w, row_bytes, n, a, nt, out, r0, r1);
         return;

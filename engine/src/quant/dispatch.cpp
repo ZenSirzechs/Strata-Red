@@ -27,7 +27,15 @@ int collect_dots(Type w, Arith a, const DotKernel** out, int cap) {
     const DotTable tables[] = {
         generic_dot_table(),
 #ifdef STRATA_QUANT_X86_TIERS
-        avx_dot_table(), avx2_dot_table(), avx512_dot_table(),
+#if defined(STRATA_QUANT_TIER_AVX) || !defined(STRATA_QUANT_TIER_AVX2) && !defined(STRATA_QUANT_TIER_AVX512)
+        avx_dot_table(),
+#endif
+#if defined(STRATA_QUANT_TIER_AVX2) || !defined(STRATA_QUANT_TIER_AVX) && !defined(STRATA_QUANT_TIER_AVX512)
+        avx2_dot_table(),
+#endif
+#if defined(STRATA_QUANT_TIER_AVX512) || !defined(STRATA_QUANT_TIER_AVX) && !defined(STRATA_QUANT_TIER_AVX2)
+        avx512_dot_table(),
+#endif
 #endif
 #ifdef STRATA_QUANT_ARM_TIERS
         neon_dot_table(),
@@ -40,7 +48,15 @@ int collect_acts(Type act, Arith a, const ActKernel** out, int cap) {
     const ActTable tables[] = {
         generic_act_table(),
 #ifdef STRATA_QUANT_X86_TIERS
-        avx_act_table(), avx2_act_table(), avx512_act_table(),
+#if defined(STRATA_QUANT_TIER_AVX) || !defined(STRATA_QUANT_TIER_AVX2) && !defined(STRATA_QUANT_TIER_AVX512)
+        avx_act_table(),
+#endif
+#if defined(STRATA_QUANT_TIER_AVX2) || !defined(STRATA_QUANT_TIER_AVX) && !defined(STRATA_QUANT_TIER_AVX512)
+        avx2_act_table(),
+#endif
+#if defined(STRATA_QUANT_TIER_AVX512) || !defined(STRATA_QUANT_TIER_AVX) && !defined(STRATA_QUANT_TIER_AVX2)
+        avx512_act_table(),
+#endif
 #endif
 #ifdef STRATA_QUANT_ARM_TIERS
         neon_act_table(),
@@ -64,8 +80,15 @@ const DotKernel* dot_kernel(Type w, Arith a, Isa max_isa) noexcept {
 const DotKernel* dot_kernel(Type w, Arith a) noexcept { return dot_kernel(w, a, best_isa()); }
 
 const DotX4Kernel* dot_x4_kernel(Type w, Arith a, Isa max_isa) noexcept {
-#ifdef STRATA_QUANT_X86_TIERS
-    const DotX4Table tables[] = {avx512_dot_x4_table(), avx2_dot_x4_table()};
+#if defined(STRATA_QUANT_X86_TIERS) && (defined(STRATA_QUANT_TIER_AVX2) || defined(STRATA_QUANT_TIER_AVX512) || !defined(STRATA_QUANT_TIER_AVX))
+    const DotX4Table tables[] = {
+#if defined(STRATA_QUANT_TIER_AVX512) || (!defined(STRATA_QUANT_TIER_AVX) && !defined(STRATA_QUANT_TIER_AVX2))
+        avx512_dot_x4_table(),
+#endif
+#if defined(STRATA_QUANT_TIER_AVX2) || (!defined(STRATA_QUANT_TIER_AVX) && !defined(STRATA_QUANT_TIER_AVX512))
+        avx2_dot_x4_table(),
+#endif
+    };
     const DotX4Kernel* best = nullptr;
     for (const DotX4Table& tb : tables) {
         for (int i = 0; i < tb.n; ++i) {

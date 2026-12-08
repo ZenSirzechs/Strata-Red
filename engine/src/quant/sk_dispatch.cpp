@@ -33,12 +33,20 @@ struct Table {
     }
 
 const Table& table() noexcept {
+#if defined(STRATA_SK_TIER_AVX512) && !defined(STRATA_SK_TIER_AVX2) && !defined(STRATA_SK_TIER_BASE)
+    static const Table t = STRATA_SK_TABLE(avx512, "avx512-vnni");
+#elif defined(STRATA_SK_TIER_AVX2) && !defined(STRATA_SK_TIER_AVX512) && !defined(STRATA_SK_TIER_BASE)
+    static const Table t = STRATA_SK_TABLE(avx2, "avx2");
+#elif defined(STRATA_SK_TIER_BASE) && !defined(STRATA_SK_TIER_AVX2) && !defined(STRATA_SK_TIER_AVX512)
+    static const Table t = STRATA_SK_TABLE(base, "scalar");
+#else
     static const Table t = []() {
         const auto& c = strata::quant::caps();
         if (c.avx512 && c.avx512_vnni) return STRATA_SK_TABLE(avx512, "avx512-vnni");
         if (c.avx2) return STRATA_SK_TABLE(avx2, "avx2");
         return STRATA_SK_TABLE(base, "scalar");
     }();
+#endif
     return t;
 }
 

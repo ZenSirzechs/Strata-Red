@@ -2191,56 +2191,6 @@ __device__ __forceinline__ void row_dot_64_sub16(const uint8_t* row, const block
     }
 }
 
-// Dual-row 16-lane sub-warp row dot for K = nb * ipb == 64 (gate + up pair, bit-exact with row_dot_64_sub16).
-template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
-__device__ __forceinline__ void row_dot2_64_sub16(const uint8_t* ra, const uint8_t* rb, const block_q8_1* x, const int (&off)[NC],
-                                                  int n, int t, float (&sa)[NC], float (&sb)[NC],
-                                                  const uint32_t* __restrict__ s_grid = nullptr) {
-    using F = Fmt<TY>;
-    using S = Split<TY>;
-#pragma unroll
-    for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
-#pragma unroll
-    for (int k = t; k < 64; k += 32) {
-        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
-#pragma unroll
-        for (int c = 0; c < NC; ++c)
-            if (EXACT_N || c < n) {
-                sa[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
-                sb[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
-            }
-    }
-    float a16[NC], b16[NC];
-#pragma unroll
-    for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
-#pragma unroll
-    for (int k = t + 16; k < 64; k += 32) {
-        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W wa = S::template load<STAGE_GRID>(ra, kbx, iqs, s_grid);
-        const typename S::W wb = S::template load<STAGE_GRID>(rb, kbx, iqs, s_grid);
-#pragma unroll
-        for (int c = 0; c < NC; ++c)
-            if (EXACT_N || c < n) {
-                a16[c] += S::apply(wa, x + off[c] + kbx * (F::qk / 32), iqs);
-                b16[c] += S::apply(wb, x + off[c] + kbx * (F::qk / 32), iqs);
-            }
-    }
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        if (EXACT_N || c < n) {
-            sa[c] = __fadd_rn(sa[c], a16[c]);
-            sb[c] = __fadd_rn(sb[c], b16[c]);
-#pragma unroll
-            for (int o = 8; o > 0; o >>= 1) {
-                sa[c] += __shfl_xor_sync(0xffffffffu, sa[c], o);
-                sb[c] += __shfl_xor_sync(0xffffffffu, sb[c], o);
-            }
-        }
-    }
-}
-
 // Bit-exact 8-lane sub-warp row dot for K = nb * ipb == 16 (Qwen4 down n_ff 512): lane t (0..7) computes items
 // t and t + 8, merges with __fadd_rn (matching warp_sum's o = 8 step where lanes 16..31 are 0.0f), then 3 shuffles.
 template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
