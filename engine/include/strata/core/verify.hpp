@@ -509,7 +509,10 @@ public:
     /// It gets this verifier's stream; false (with the message in `err`) fails the launch.
     void set_pre_launch(std::function<bool(cudaStream_t cs, std::string& err)> f) { pre_launch_ = std::move(f); }
     /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
-    void set_no_pcie_share(bool on) { no_pcie_share_ = on; }
+    void set_no_pcie_share(bool on, std::vector<float>* route_usage = nullptr) {
+        no_pcie_share_ = on;
+        hits_route_usage_ = route_usage;
+    }
     bool device_hits_active() const {
         return device_hits_ && no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
                adapt_gate_ == nullptr && m_bal_ == nullptr;
@@ -867,6 +870,16 @@ private:
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
     uint32_t* h_seq_ = nullptr;  uint32_t* m_seq_ = nullptr;
+    // STRATA_VERIFY_HITS_SKIP: per-step metadata for all cached window graphs. Activations reuse h_x_/m_x_.
+    uint32_t* h_hits_steps_ = nullptr;  uint32_t* m_hits_steps_ = nullptr;   // [ring - 1][ready, miss count]
+    size_t hits_step_slots_ = 0;
+    int32_t* h_hits_ids_ = nullptr;     int32_t* m_hits_ids_ = nullptr;
+    uint8_t* h_hits_misses_ = nullptr;  uint8_t* m_hits_misses_ = nullptr;
+    float* m_hits_weights_ = nullptr;
+    std::vector<float>* hits_route_usage_ = nullptr;  // adaptive placement also counts fully resident steps
+    bool device_hits_skip_active() const;
+    bool allocate_hits_slots(std::string& err);
+    void serve_hits_pool(PoolMultiFn pool, void* user, int T, int G, int64_t slot, int tb, int n, int64_t layer);
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
     uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed

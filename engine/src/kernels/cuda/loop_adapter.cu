@@ -316,7 +316,30 @@ struct LoopAdapterStore {
         return p;
     }
 
-    bool flush_uploads(std::string& err) {
+    bool flush_uploads(std::string& err, bool independent_upload) {
+        cudaStream_t stream = nullptr;
+        if (independent_upload && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            stream = nullptr;
+        }
+        if (stream != nullptr) {
+            cudaError_t e = cudaSuccess;
+            for (const UploadSlab& s : slabs) {
+                if (s.host.empty()) continue;
+                e = cudaMemcpyAsync(s.dev, s.host.data(), s.host.size(), cudaMemcpyHostToDevice, stream);
+                if (e != cudaSuccess) break;
+            }
+            // Keep the source vectors alive until even a partial submission has completed.
+            const cudaError_t completion = cudaStreamSynchronize(stream);
+            cudaStreamDestroy(stream);
+            if (e == cudaSuccess) e = completion;
+            if (e != cudaSuccess) {
+                err = std::string("loop_adapter: upload failed: ") + cudaGetErrorString(e);
+                return false;
+            }
+            for (UploadSlab& s : slabs) std::vector<uint8_t>().swap(s.host);
+            return true;
+        }
         for (UploadSlab& s : slabs) {
             if (!s.host.empty()) {
                 const cudaError_t e = cudaMemcpy(s.dev, s.host.data(), s.host.size(), cudaMemcpyHostToDevice);
@@ -896,8 +919,9 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
 }
 
 // Fixed scratch buffers + cuBLAS handle (shared by both adapter formats).
-bool finish_store(LoopAdapterStore& st, LoopAdapter& cfg, int total_hooks, int max_in_dim, std::string& err) {
-    if (!st.flush_uploads(err)) {
+bool finish_store(LoopAdapterStore& st, LoopAdapter& cfg, int total_hooks, int max_in_dim, std::string& err,
+                  bool independent_upload) {
+    if (!st.flush_uploads(err, independent_upload)) {
         st.reset();
         return false;
     }
@@ -1009,13 +1033,13 @@ bool upload_dual_parts(LoopAdapterStore& st, const std::map<std::string, HostTen
 }
 
 bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, HostTensor>& tensors, LoopAdapter& cfg,
-                     bool per_pass_cond, std::string& err) {
+                     bool per_pass_cond, std::string& err, bool independent_upload = false) {
     st.reset();
     st.device = dev;
     if (cfg.dual_coda) {
         int total_hooks = 0, max_in_dim = (int) cfg.n_embd;
         if (!upload_dual_parts(st, tensors, cfg, total_hooks, max_in_dim, err)) { st.reset(); return false; }
-        return finish_store(st, cfg, total_hooks, max_in_dim, err);
+        return finish_store(st, cfg, total_hooks, max_in_dim, err, independent_upload);
     }
 
     auto req = [&](const std::string& name) -> const HostTensor* {
@@ -1202,7 +1226,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     }
 
     // 5. Fixed scratch buffers + cuBLAS handle for fast batched prefill
-    return finish_store(st, cfg, total_hooks, max_in_dim, err);
+    return finish_store(st, cfg, total_hooks, max_in_dim, err, independent_upload);
 }
 
 }  // namespace
@@ -1237,7 +1261,7 @@ void loop_adapter_free() {
 
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
                        int64_t n_embd, int64_t hc, std::string& summary, std::string& err, bool cd_thinking,
-                       int32_t think_start_id, int32_t think_end_id) {
+                       int32_t think_start_id, int32_t think_end_id, const std::function<bool()>& before_upload) {
     loop_adapter_free();
     if (num_passes < 2) {
         err = "loop_adapter: --loop-passes must be >= 2 (got " + std::to_string(num_passes) + ")";
@@ -1382,8 +1406,12 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         return false;
     }
 
+    if (before_upload && !before_upload()) {
+        err = "loop_adapter: startup cancelled before device upload";
+        return false;
+    }
     const int dev = current_dev();
-    if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err)) return false;
+    if (!upload_to_store(g_stores[dev], dev, tensors, cfg, per_pass_cond, err, (bool) before_upload)) return false;
 
     cfg.is_loaded = true;
     g_pub = cfg;

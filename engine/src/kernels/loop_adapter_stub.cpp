@@ -14,7 +14,7 @@ const LoopAdapter& loop_adapter() {
 }
 
 bool loop_adapter_load(const std::string&, int, float, int64_t, int64_t, int64_t, std::string&, std::string& err, bool,
-                       int32_t, int32_t) {
+                       int32_t, int32_t, const std::function<bool()>&) {
     err = "loop_adapter: --loop-adapter is only supported on CUDA/HIP builds";
     return false;
 }

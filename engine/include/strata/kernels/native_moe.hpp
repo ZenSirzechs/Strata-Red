@@ -28,6 +28,11 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
 // CUDA Q4 single-token combine. CPU rows must be ready and all rows float4-aligned.
 void native_moe_combine_hybrid_t1(const float* cpu_rows, const float* hits, const int32_t* dst, const int32_t* count,
                                   const float* weights, const float* shared, float* output, int width, void* stream);
+/// CUDA device-hits finish. Waits for the mapped miss rows, combines in route order, and adds the sigmoid-scaled shared row.
+void native_moe_finish_hits(const uint32_t* flag, uint32_t ring, bool wait_for_ple, const float* cpu_rows,
+                            const float* hits, const int32_t* dst, const int32_t* hit_count, const float* weights,
+                            const float* shared, const float* shared_gate, float* output, int64_t width,
+                            int n_tok, void* stream);
 /// STRATA_VERIFY_RESIDENT: the same, reading every part as `0.0f + hit[i]` - bitwise what a zeroed part row plus
 /// moe_hit_add (parts += hit) gave, without the zero fill and the add launch.
 void native_moe_combine_multi_hits(const float* hits, const float* weights, const float* shared, float* output,

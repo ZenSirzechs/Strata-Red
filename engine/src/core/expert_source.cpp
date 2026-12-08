@@ -5560,6 +5560,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
+        GpuPlanSink& P = *d.plan;
+        auto resident = [&](int64_t i) {
+            if (P.device_misses != nullptr) return P.device_misses[i] == 0;
+            return d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] >= 0;
+        };
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
@@ -5578,7 +5583,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (first_of[i] == i) {
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
-                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                if (e >= 0 && e < d.n_expert && !resident(i) &&
                     !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
             }
         }
@@ -5601,7 +5606,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int q = 0; q < nd; ++q) {
                 const int32_t e = ids[distinct[q]];
                 if (e < 0 || e >= d.n_expert || minr[q] < tail_rank) continue;
-                if (d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ||
+                if (resident(distinct[q]) ||
                     (d.peer != nullptr && d.peer->has(d.layers, e))) continue;   // resident
                 skip_d[q] = true;
                 --nmiss;
@@ -5618,13 +5623,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[distinct[q]];
                 int rows = 0;
                 for (int64_t i = 0; i < n; ++i) rows += first_of[i] == distinct[q];
-                const int res = skip_d[q] ? 2 : (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 1 : 0;
+                const int res = skip_d[q] ? 2 : (e >= 0 && e < d.n_expert && resident(distinct[q])) ? 1 : 0;
                 std::fprintf(route_dump, " %d:%d:%d", (int) e, rows, res);
             }
             std::fputc(10, route_dump);
         }
         // STRATA_PCIE_BALANCE (opt-in, #1548): the count comes from the measured CPU and GPU costs instead of the share
-        const bool pcie_ok = (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
+        const bool pcie_ok = P.device_misses == nullptr && (d.pcie_num > 0 || d.pcie_model.on) && d.src->pcie_layer(d.layers);
         int m = pcie_ok ? d.pcie_model.pick(nmiss, (nmiss * d.pcie_num) >> 8) : 0;
         // STRATA_PCIE_MIN1 (opt-in): the share rounds to 0 for 1-2 misses per layer, so the PCIe lane idles on the typical
         // decode step; with >= 2 misses give it at least one (the last in routing order).  It only flies if its blob is
@@ -5632,7 +5637,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         static const bool pcie_min1 = [] { const char* v = std::getenv("STRATA_PCIE_MIN1"); return v && std::atoi(v) != 0; }();
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
-        GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
         // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
@@ -5664,11 +5668,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 continue;
             }
             if (e >= 0 && e < d.n_expert) {
-                const int32_t slot = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
-                if (slot >= 0) {
+                const int32_t slot = P.device_misses != nullptr ? -1 : d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
+                if (P.device_misses != nullptr ? P.device_misses[i0] == 0 : slot >= 0) {
                     kd = 0;
-                    ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
-                                                                                 : (size_t) slot * (size_t) d.cache_blob));
+                    if (slot >= 0) {
+                        ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                     : (size_t) slot * (size_t) d.cache_blob));
+                    }
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
                     kd = 2;                        // multi-GPU: the second GPU computes it
                 } else if (helper_holds(e)) {
@@ -6415,7 +6421,8 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
-                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad) {
+                             int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
+                             ArenaLoadProgress* progress) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
         return pad != nullptr ? pad->blob_off(l, e) : lay.blob_offset(l, e);
@@ -6436,7 +6443,8 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         uint64_t max_chunk = 0;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
-            max_chunk = std::max<uint64_t>(max_chunk, std::max<uint64_t>(fm.up_off, lay.bytes[(size_t) l] - fm.down_off) * 16);
+            max_chunk = std::max<uint64_t>(max_chunk, std::max<uint64_t>(fm.up_off, lay.bytes[(size_t) l] - fm.down_off) *
+                                                     ArenaLoadProgress::experts_per_chunk);
         }
         std::mutex err_mu;
         std::string err;
@@ -6478,7 +6486,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                     }
                     const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
                     const uint64_t total = per[r] * (uint64_t) lay.n_expert;
-                    const uint64_t chunk = per[r] * 16;           // 16 experts per read
+                    const uint64_t chunk = per[r] * ArenaLoadProgress::experts_per_chunk;
                     for (uint64_t done = 0; done < total; done += chunk) {
                         const uint64_t n = std::min<uint64_t>(chunk, total - done);
                         const uint64_t a0 = (src + done) / kSector * kSector;
@@ -6498,6 +6506,8 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                             const uint64_t e = done / per[r] + k;
                             std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], q + k * per[r], (size_t) per[r]);
                         }
+                        if (progress != nullptr && r == 2)
+                            progress->experts_loaded(l, (int64_t) (done / per[r]), (int64_t) (n / per[r]));
                     }
                 }
             }
@@ -6551,7 +6561,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 FILE* const f = file.f;
                 const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
                 const uint64_t total = per[r] * (uint64_t) lay.n_expert;
-                const uint64_t chunk = per[r] * 16;           // 16 experts per read
+                const uint64_t chunk = per[r] * ArenaLoadProgress::experts_per_chunk;
                 buf.resize((size_t) chunk);
                 for (uint64_t done = 0; done < total; done += chunk) {
                     const uint64_t n = std::min<uint64_t>(chunk, total - done);
@@ -6562,6 +6572,8 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         const uint64_t e = done / per[r] + k;
                         std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
                     }
+                    if (progress != nullptr && r == 2)
+                        progress->experts_loaded(l, (int64_t) (done / per[r]), (int64_t) (n / per[r]));
                 }
             }
         }
@@ -6581,11 +6593,48 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     return st;
 }
 
+void ArenaLoadProgress::registered(const uint8_t* base, uint64_t bytes) {
+    std::lock_guard lock(mutex_);
+    pinned_ = {base, bytes};
+    changed_.notify_one();
+}
+
+void ArenaLoadProgress::experts_loaded(int64_t layer, int64_t first, int64_t count) {
+    std::lock_guard lock(mutex_);
+    ready_.push_back({layer, first, count});
+    changed_.notify_one();
+}
+
+void ArenaLoadProgress::finish() {
+    std::lock_guard lock(mutex_);
+    finished_ = true;
+    changed_.notify_one();
+}
+
+ArenaLoadProgress::PinnedData ArenaLoadProgress::wait_registered() {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] { return pinned_.base != nullptr || finished_; });
+    return pinned_;
+}
+
+ArenaLoadProgress::ReadyExperts ArenaLoadProgress::wait_experts(size_t index) {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] { return index < ready_.size() || finished_; });
+    return index < ready_.size() ? ready_[index] : ReadyExperts{};
+}
+
 ArenaExpertSource::~ArenaExpertSource() { close(); }
 
 bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads,
                              std::string& err, uint64_t max_pinned_bytes,
-                             const std::string& shared_arena_file) {
+                             const std::string& shared_arena_file, ArenaLoadProgress* progress,
+                             const std::chrono::steady_clock::time_point* startup_epoch) {
+    using Clock = std::chrono::steady_clock;
+    auto startup_seconds = [&](Clock::time_point at) { return std::chrono::duration<double>(at - *startup_epoch).count(); };
+    auto startup_log = [&](const char* event) {
+        if (startup_epoch != nullptr)
+            std::fprintf(stderr, "strata generate: fast start [+%.3f s] %s\n", startup_seconds(Clock::now()), event);
+    };
     close();
     const std::string path = pack_dir + "/experts.bin";
     // plan v0.3 P6: the layout (canonical, or a native pack's per-layer blobs) was loaded by the driver
@@ -6893,14 +6942,16 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 #else
     const bool deferred = false;
 #endif
-    PinnedArena* a = by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{}, need_ranges,
-                                               max_pinned_bytes, shared_arena_file, pack_hash)
-                   : deferred ? new PinnedArena(want + (uint64_t) blob, bounds, PinnedArena::Deferred{})
-                              : new PinnedArena(want + (uint64_t) blob, bounds, max_pinned_bytes,
-                                                shared_arena_file, pack_hash);
+    startup_log("arena allocation and registration start");
+    std::unique_ptr<PinnedArena> owned(by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{},
+                                                                  need_ranges, max_pinned_bytes, shared_arena_file, pack_hash)
+                                        : deferred ? new PinnedArena(want + (uint64_t) blob, bounds, PinnedArena::Deferred{})
+                                                   : new PinnedArena(want + (uint64_t) blob, bounds, max_pinned_bytes,
+                                                                     shared_arena_file, pack_hash));
+    PinnedArena* const a = owned.get();
+    startup_log("arena allocation and registration end");
     if (!a->valid()) {
         const std::string why = a->note;
-        delete a;
         err = "ArenaExpertSource: the arena could not be reserved (" +
               std::to_string(want + (uint64_t) blob) + " B)" +
               (why.empty() ? std::string{} : ": " + why);
@@ -6919,7 +6970,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         files.push_back(path);
     }
     std::string why;
+    startup_log("arena I/O selection start");
     const bool unbuffered = experts_unbuffered(files, want + (uint64_t) blob, why);
+    startup_log("arena I/O selection end");
     const int readers = unbuffered ? std::max(threads, 16) : threads;   // 16 keep a PCIe 5 drive's queue full
     LoadStats st;
     // A shared arena (--shared-expert-arena, the replicas): ONE engine reads the experts into it, the others wait and skip the
@@ -6959,6 +7012,25 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
     }
+    // Complete the CUDA mapping before the consumer sizes the cache. A published arena stays alive on read failure
+    // too, until the consumer has drained its copy stream and destroys the source.
+    void* startup_alias = nullptr;
+    if (progress != nullptr && from_gguf && !deferred && !padded_ && !arena_mmap && arena_state == nullptr &&
+        a->slice_bytes == 0 && a->registered_bytes >= want) {
+        if (cudaHostGetDevicePointer(&startup_alias, a->data(), 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            startup_alias = nullptr;
+        }
+    }
+    if (progress != nullptr && startup_alias == nullptr) {
+        if (arena_leader) arena_state->store(0, std::memory_order_release);
+        err = "ArenaExpertSource: fast start needs a fully mapped GGUF arena";
+        return false;
+    }
+    if (startup_alias != nullptr) {
+        arena_ = owned.release();
+        progress->registered(a->data(), a->registered_bytes);
+    }
     std::atomic<int> ready{0};
     std::thread reg;
     if (deferred) {
@@ -6970,31 +7042,48 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         });
     }
     const std::atomic<int>* rp = deferred ? &ready : nullptr;
+    Clock::time_point read_start;
+    if (startup_epoch != nullptr && !arena_skip) {
+        read_start = Clock::now();
+        std::fprintf(stderr, "strata generate: fast start [+%.3f s] arena read start (%s, %d readers)\n",
+                     startup_seconds(read_start), unbuffered ? "unbuffered" : "buffered", readers);
+    }
     if (arena_skip) {
         st.ok = true;
         st.bytes = want;
         st.seconds = 0.0;
         std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
     } else if (from_gguf) {
-        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr);
+        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr,
+                              startup_alias != nullptr ? progress : nullptr);
     } else {
         if (unbuffered && !padded_) st = load_experts_direct(path, a->data(), loff, lbytes, readers, /*chunk=*/8u << 20, rp);
         if (!unbuffered || padded_ || (!st.ok && st.error.empty()))   // unaligned ranges / the padded layout: the buffered reader
             st = load_experts_ranges(path, a->data(), loff, lbytes, threads, /*chunk=*/8u << 20, rp, padded_ ? &pad_ : nullptr,
                                      /*drop_behind=*/strata::core::page_cache_drop::enabled());   // integrated gfx11 under Linux
     }
+    if (startup_epoch != nullptr && !arena_skip) {
+        const auto read_end = Clock::now();
+        const double elapsed = std::chrono::duration<double>(read_end - read_start).count();
+        if (st.ok && st.bytes == want) {
+            const double gib = (double) st.bytes / 1073741824.0;
+            std::fprintf(stderr, "strata generate: fast start [+%.3f s] arena read end (%.2f GiB in %.3f s, %.2f GiB/s)\n",
+                         startup_seconds(read_end), gib, elapsed, elapsed > 0.0 ? gib / elapsed : 0.0);
+        } else {
+            std::fprintf(stderr, "strata generate: fast start [+%.3f s] arena read end (failed after %.3f s)\n",
+                         startup_seconds(read_end), elapsed);
+        }
+    }
     if (reg.joinable()) reg.join();
     std::fprintf(stderr, "strata generate: expert arena read %s (%s)\n", unbuffered ? "unbuffered" : "through the file cache",
                  why.c_str());
     if (!st.ok) {
         if (arena_leader) arena_state->store(0, std::memory_order_release);   // (somebody else may try)
-        delete a;
         err = "ArenaExpertSource: the expert load was refused: " + (st.error.empty() ? std::string("unknown") : st.error);
         return false;
     }
     if (st.bytes != want) {
         if (arena_leader) arena_state->store(0, std::memory_order_release);
-        delete a;
         err = "ArenaExpertSource: the load read " + std::to_string(st.bytes) + " B of " + std::to_string(want);
         return false;
     }
@@ -7027,7 +7116,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         std::fprintf(stderr, "strata generate: STRATA_ARENA_MMAP: %s %s (the next start maps it)\n",
                      ok ? "wrote" : "could NOT write", path.c_str());
     }
-    arena_ = a;
+    if (owned) arena_ = owned.release();
     base_ = a->data();
     pinned_bytes_ = a->registered_bytes;
     // plan v0.3 P6: device aliases of the mapped registration, for the PCIe share of the misses
@@ -7060,6 +7149,8 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                 for (int64_t e = 0; e < n_expert && !layer_pcie_[(size_t) l]; ++e)
                     layer_pcie_[(size_t) l] = pinned(l, e) ? 1 : 0;
         }
+    } else if (startup_alias != nullptr) {
+        dev_slice_.push_back((const uint8_t*) startup_alias);
     } else if (a->registered_bytes > 0) {
         std::vector<uint64_t> starts = a->slice_bytes > 0 ? a->slice_starts : std::vector<uint64_t>{0};
         for (uint64_t off : starts) {

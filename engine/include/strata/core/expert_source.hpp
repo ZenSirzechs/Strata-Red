@@ -434,6 +434,7 @@ struct GpuPlanSink {
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
     float* hit_out_dev = nullptr;   ///< device address of this group's hit_out buffer on the primary GPU (P2P peer scatter)
     bool device_hits_only = false;   ///< STRATA_VERIFY_DEVICE_HITS=1: GPU built its own hit plan; host only marks kind[]
+    const uint8_t* device_misses = nullptr;   ///< per-entry miss mask from that plan, borrowed for one pool call
     uint32_t want_flag = 0;          ///< direct GPU-to-GPU: flag value to signal upon peer completion
     bool peer_signals_flag = false;  ///< direct GPU-to-GPU: set when peer GPU directly signals the flag over PCIe
 };
@@ -1337,6 +1338,30 @@ private:
     uint64_t startup_blob_bytes_ = 0, startup_us_ = 0;   ///< the staged reads' counters at its begin (put back at the end)
 };
 
+/// Startup-only handoff from a GGUF arena reader to the cache fill. The owning source keeps the arena alive.
+class ArenaLoadProgress {
+public:
+    static constexpr int experts_per_chunk = 16;
+    ArenaLoadProgress(size_t layers, size_t experts) {
+        ready_.reserve(layers * ((experts + experts_per_chunk - 1) / experts_per_chunk));
+    }
+    struct PinnedData { const uint8_t* base = nullptr; uint64_t bytes = 0; };
+    struct ReadyExperts { int64_t layer = -1; int64_t first = 0; int64_t count = 0; };
+
+    void registered(const uint8_t* base, uint64_t bytes);
+    void experts_loaded(int64_t layer, int64_t first, int64_t count);
+    void finish();
+    PinnedData wait_registered();
+    ReadyExperts wait_experts(size_t index);
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    PinnedData pinned_;
+    std::vector<ReadyExperts> ready_;
+    bool finished_ = false;
+};
+
 // ================================ THE RESIDENT ARENA (R2.1) ================================
 //
 // **THE MMAP ABOVE IS THE REVIEW'S FINDING C1 AND IT IS WORTH 2.2x.**  Read the comment on `FileExpertSource`
@@ -1363,7 +1388,8 @@ public:
     /// Allocates and loads `<pack_dir>/experts.bin`.  Prints nothing; the caller reports `note()` and the load
     /// rate, because those are the two numbers that say whether the arena is the one that was asked for.
     bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads, std::string& err,
-              uint64_t max_pinned_bytes = 0, const std::string& shared_arena_file = {});
+              uint64_t max_pinned_bytes = 0, const std::string& shared_arena_file = {}, ArenaLoadProgress* progress = nullptr,
+              const std::chrono::steady_clock::time_point* startup_epoch = nullptr);
     /// Plan v0.3 P6: a native pack without experts.bin takes its experts from the model's GGUF: `native` is the
     /// --native shard, and native_experts.txt names the other shards beside it (per layer, or per role in v4).
     void set_gguf(const std::string& native) { gguf_ = native; }
@@ -1480,6 +1506,6 @@ bool check_experts_gguf(const std::string& native, const strata::kernels::cpu::E
 /// `pad` (optional): the destination is the page-aligned padded layout (pin by need), see PadMap.
 LoadStats load_experts_gguf(const std::string& native, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered = false, const std::atomic<int>* ready = nullptr,
-                            const PadMap* pad = nullptr);
+                            const PadMap* pad = nullptr, ArenaLoadProgress* progress = nullptr);
 
 }  // namespace strata::core

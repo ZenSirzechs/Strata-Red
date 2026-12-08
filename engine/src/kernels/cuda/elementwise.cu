@@ -259,6 +259,37 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
         for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = const_cast<const float4*>(sr)[i];
     }
 }
+
+__global__ void copy_device_hits_misses_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
+                                               const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ hit_count,
+                                               const volatile uint32_t* flag, uint32_t ring, bool wait_for_ple) {
+    const int row = blockIdx.x;
+    __shared__ bool hit;
+    if (threadIdx.x == 0) {
+        const int hits = *hit_count;
+        const bool all_hit = hits == (int) gridDim.x;
+        bool row_hit = all_hit;
+        if (!all_hit) {
+            for (int i = 0; i < hits; ++i) row_hit |= hit_rows[i] == row;
+        }
+        // A hit row needs no CPU data, even when other rows in the group do.
+        if (!row_hit || wait_for_ple) {
+            while (*flag < ring) strata_spin_pause();
+            __threadfence_system();
+        }
+        hit = row_hit;
+    }
+    __syncthreads();
+    const int64_t offset = (int64_t) row * row4;
+    if (hit) {
+        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x)
+            dst[offset + i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x)
+            dst[offset + i] = const_cast<const float4*>(src)[offset + i];
+    }
+}
+
 namespace {
 __global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
                                     int64_t w4) {
@@ -496,6 +527,18 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
 }
+void copy_device_hits_misses(const uint32_t* flag, uint32_t value, bool wait_for_ple, float* dst, const float* src,
+                             int64_t rows, int64_t width, const int32_t* hit_rows, const int32_t* hit_count,
+                             void* stream) {
+    if (rows <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        std::fprintf(stderr, "copy_device_hits_misses: width must be a multiple of 4 and both pointers 16-byte aligned\n");
+        std::exit(1);
+    }
+    copy_device_hits_misses_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, hit_count, flag, value, wait_for_ple);
+    check_launch("copy_device_hits_misses");
+}
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
     if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
@@ -595,6 +638,46 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
                                                                         x_out, ids_out, d_seq, doorbell_fence_after());
     check_launch("doorbell_publish_res");
+}
+
+__global__ void doorbell_publish_hits_kernel(const float* x, const int32_t* ids, const float* weights, int n, int entries,
+                                             const int32_t* hit_rows, const int32_t* hit_count, float* x_out,
+                                             int32_t* ids_out, float* weights_out, uint8_t* misses_out, uint32_t* step,
+                                             uint32_t* seq, uint32_t ring, int fence_after) {
+    __shared__ uint8_t missed[1024];
+    const int hits = *hit_count;
+    const int misses = entries - hits;
+    if (misses != 0) {
+        for (int i = threadIdx.x; i < entries; i += blockDim.x) missed[i] = 1;
+        __syncthreads();
+        for (int i = threadIdx.x; i < hits; i += blockDim.x) missed[hit_rows[i]] = 0;
+        __syncthreads();
+        for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+    }
+    for (int i = threadIdx.x; i < entries; i += blockDim.x) {
+        ids_out[i] = ids[i];
+        misses_out[i] = misses != 0 ? missed[i] : 0;
+        if (weights_out != nullptr) weights_out[i] = weights[i];
+    }
+    if (threadIdx.x == 0) step[1] = misses;
+    if (misses != 0 || (int) threadIdx.x < entries) __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile uint32_t*) step = ring;
+        *(volatile uint32_t*) seq = ring;
+        if (fence_after) __threadfence_system();
+    }
+}
+
+void doorbell_publish_hits(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t entries,
+                           const int32_t* hit_rows, const int32_t* hit_count, float* x_out, int32_t* ids_out,
+                           float* weights_out, uint8_t* misses_out, uint32_t* step, uint32_t* seq, uint32_t ring,
+                           void* stream) {
+    if (entries > 1024) { std::fprintf(stderr, "doorbell_publish_hits: too many entries\n"); std::exit(1); }
+    doorbell_publish_hits_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        x, ids, weights, (int) n, (int) entries, hit_rows, hit_count, x_out, ids_out, weights_out, misses_out, step,
+        seq, ring, doorbell_fence_after());
+    check_launch("doorbell_publish_hits");
 }
 
 __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int64_t n) {

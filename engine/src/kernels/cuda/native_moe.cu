@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -153,6 +154,91 @@ __global__ void combine_k_vec4(const float4* parts4_, const float* weights_,
     }
     output4[c4] = sum;
 }
+#if !defined(__HIPCC__)
+// The hit add and shared scaling used to run in translation units built without --use_fast_math.
+__device__ __forceinline__ float hit_plus_zero(float hit) {
+    float result;
+    asm("add.rn.f32 %0, 0f00000000, %1;" : "=f"(result) : "f"(hit));
+    return result;
+}
+
+__device__ __forceinline__ float scale_shared(float value, float gate) {
+    float result;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(result) : "f"(value), "f"(gate));
+    return result;
+}
+
+__device__ __forceinline__ float shared_gate_sigmoid(float logit) {
+    // __fdividef(1, 1 + __expf(-logit)) from the unfused scaling kernel, with gradual underflow.
+    float result;
+    asm("{ .reg .f32 e;"
+        "mul.f32 e, %1, 0fBFB8AA3B;"   // -log2(e)
+        "ex2.approx.f32 e, e;"
+        "add.f32 e, e, 0f3F800000;"
+        "div.approx.f32 %0, 0f3F800000, e; }" : "=f"(result) : "f"(logit));
+    return result;
+}
+
+__global__ void finish_device_hits_kernel(const volatile uint32_t* flag, uint32_t ring, bool wait_for_ple,
+                                          const volatile float4* cpu4, const float4* hits4,
+                                          const int32_t* dst, const int32_t* hit_count, const float* weights,
+                                          const float4* shared4, const float* shared_gate, float4* output4, int64_t n4) {
+    constexpr int all_hits = (1 << KU) - 1;
+    const int token = blockIdx.y;
+    __shared__ int token_hits;
+    if (threadIdx.x < 32) {
+        const int count = *hit_count;
+        int mask = all_hits;
+        if (count != KU * (int) gridDim.y) {
+            mask = 0;
+            for (int i = threadIdx.x; i < count; i += 32) {
+                const int row = dst[i] - token * KU;
+                if (row >= 0 && row < KU) mask |= 1 << row;
+            }
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) mask |= __shfl_xor_sync(0xffffffffu, mask, d);
+        }
+        if (threadIdx.x == 0) {
+            if (mask != all_hits || wait_for_ple) {
+                while (*flag < ring) strata_spin_pause();
+                __threadfence_system();
+            }
+            token_hits = mask;
+        }
+    }
+    __syncthreads();
+    const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= n4) return;
+
+    float4 sum;
+#pragma unroll
+    for (int rank = 0; rank < KU; ++rank) {
+        const int64_t i = (token * KU + rank) * n4 + col;
+        float4 part;
+        if ((token_hits >> rank) & 1) {
+            const float4 hit = hits4[i];
+            part = make_float4(hit_plus_zero(hit.x), hit_plus_zero(hit.y), hit_plus_zero(hit.z), hit_plus_zero(hit.w));
+        } else {
+            part = const_cast<const float4*>(cpu4)[i];
+        }
+        const float w = weights[token * KU + rank];
+        if (rank == 0) {
+            sum = make_float4(part.x * w, part.y * w, part.z * w, part.w * w);
+        } else {
+            sum.x = fmaf(part.x, w, sum.x);
+            sum.y = fmaf(part.y, w, sum.y);
+            sum.z = fmaf(part.z, w, sum.z);
+            sum.w = fmaf(part.w, w, sum.w);
+        }
+    }
+    const float gate = shared_gate_sigmoid(__ldg(shared_gate + token));
+    const int64_t i = token * n4 + col;
+    const float4 sh = shared4[i];
+    output4[i] = make_float4(sum.x + scale_shared(sh.x, gate), sum.y + scale_shared(sh.y, gate),
+                             sum.z + scale_shared(sh.z, gate), sum.w + scale_shared(sh.w, gate));
+}
+#endif
+
 __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4_,
                                       const int32_t* dst_, const int32_t* count_,
                                       const float* weights_, const float4* shared4_,
@@ -273,6 +359,20 @@ void launch_combine(const float* parts, const float* weights, const float* share
 }
 void native_moe_combine_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_moe_combine_enabled() { return enabled.load(std::memory_order_relaxed); }
+#if !defined(__HIPCC__)
+void native_moe_finish_hits(const uint32_t* flag, uint32_t ring, bool wait_for_ple, const float* cpu_rows,
+                            const float* hits, const int32_t* dst, const int32_t* hit_count, const float* weights,
+                            const float* shared, const float* shared_gate, float* output, int64_t width,
+                            int n_tok, void* stream) {
+    const int64_t n4 = width / 4;
+    finish_device_hits_kernel<<<dim3(unsigned((n4 + 127) / 128), unsigned(n_tok)), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        flag, ring, wait_for_ple, reinterpret_cast<const volatile float4*>(cpu_rows),
+        reinterpret_cast<const float4*>(hits), dst, hit_count, weights, reinterpret_cast<const float4*>(shared),
+        shared_gate, reinterpret_cast<float4*>(output), n4);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+#endif
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
 void native_moe_combine_hybrid_t1(const float* cpu_rows, const float* hits, const int32_t* dst, const int32_t* count,
                                   const float* weights, const float* shared, float* output, int width, void* stream) {

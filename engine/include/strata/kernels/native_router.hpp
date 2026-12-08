@@ -27,6 +27,12 @@ void native_router_topk_logits(const float* logits, int32_t* ids, float* weights
 void native_router_topk_publish(const float* logits, int32_t* ids, float* weights, const int32_t* res,
                                 const float* x, int width, float* mapped_x, int32_t* mapped_ids,
                                 uint32_t* seq, uint32_t ring, void* stream, unsigned long long* publish_ns = nullptr);
+/// CUDA 256x8 single-token router, partial resident plan and hits-skip doorbell. Width is in floats.
+void native_router_topk_hits_publish(const float* logits, int32_t* ids, float* weights, const int32_t* res,
+                                     const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                                     int32_t* plan, long long cap, const float* x, int width, float* mapped_x,
+                                     int32_t* mapped_ids, uint8_t* mapped_misses, uint32_t* step, uint32_t* seq,
+                                     uint32_t ring, void* stream);
 #endif
 /// STRATA_ROUTE_RESIDENT: swap non-resident tail-rank experts for resident ones within `margin` logits (see the .cu).
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.

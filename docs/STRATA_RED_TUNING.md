@@ -88,3 +88,65 @@ Conclusion: `T=1` looped decode without MTP is solidly bound by GDDR6 / PCIe mem
   - Retrieved exact buried needle **`7.41E+25`** from Ch 8 and disambiguated all three attempts across Ch 6 and Ch 8.
 - **Note:** `STRATA_LOOP_PREFILL_TAIL` can be raised (e.g. `2048` or `4096`) in config `"env"` for coding tasks where more recent context should run full 3-pass prefill.
 - **Optional untested switch for 111K+ QSA:** `STRATA_SELECT_LONG=1` (multi-CTA bit-exact QSA block scoring/top-k past `65,536` tokens; opt-in on `sm_86`).
+
+---
+
+## 5. Next Leads (measured 2026-12-08)
+
+All runs: `strata.exe` greedy `--tokens ... --max-new N`, the config's args and env (`--spec 2 --suffix-draft 0`), short prompt, so short context. Numbers are from one run each; repeat runs of the same setting moved by about 1 tok/s.
+
+| Setting | Looped decode | Notes |
+|---|---:|---|
+| 262K max ctx (as configured) | `54.8–55.7 tok/s` | 9,711 of 10,240 experts resident: the doorbell graph |
+| 32K max ctx | `56.4 tok/s` | 10,198 resident: still the doorbell graph |
+| 8K max ctx | **`61.7–62.0 tok/s`** | 10,240 resident: the zero-doorbell graph |
+| 8K max ctx, `STRATA_VERIFY_ALL_RESIDENT=0` | `55.8 tok/s` | Same residency, doorbell graph forced |
+| 262K, `--mtp mtp-rt --spec 2` (code prompt, 256 tokens) | **`68.3–70.1 tok/s`** | 85.5–91.0% of drafts accepted, 1.85–1.90 tokens per round, +538 MiB VRAM |
+| 262K, `--mtp mtp-rt --spec 3` | `71.0 tok/s` | 63.3% accepted, 2.25 tokens per round |
+| 262K, `STRATA_VERIFY_DEVICE_HITS=0 STRATA_VERIFY_DEVICE_PLAN=1` | `55.0 tok/s` | No gain; the greedy output differed from the default run at token 3 |
+| 262K, `--prefill 1024` or `2048` | `56.1` / `55.8 tok/s` | Free VRAM before the expert cache unchanged (11.12 GiB) |
+
+Findings:
+- **The doorbell graph costs 1.85 ms per token (10.6%) with zero CPU experts.** The 8K pair above isolates it: same residency, same context, only the graph differs. At the target contexts (111K–262K) the elastic K/V always takes slots from the expert cache, so decode always runs the doorbell graph. A graph that skips a layer's miss handling when the device finds every routed expert resident (for example a CUDA conditional IF node on a device flag) would recover most of this at every context length. Not built.
+- **MTP works with the loop.** On a code prompt it is +24% to +29%. The greedy output matched the plain run for the first 185–215 tokens, then took a different near-tie token. The 2-token window is not bit-identical to the 1-token window. Not yet measured on prose, thinking, or long context.
+- **262K max context holds 0.75 GiB more VRAM before the expert cache than 8K** (11.12 vs 11.87 GiB free). Only 0.14 GiB of that is the K/V's initial cells, and the prefill chunk size is not the cause. Source not found yet.
+
+## 6. Doorbell Graph Work (2026-12-08, uncommitted)
+
+Where the doorbell graph lost time (nsys, 64 tokens, 8K context, all experts resident, doorbell forced against the zero-doorbell graph): 1.68 ms of extra GPU time per token. About 1.06 ms was the per-step waits for the host (`wait_flag_ge`, `wait_copy_i32`). About 0.5 ms was the PCIe-share kernels (`fetch_blobs`, `rebase_ptrs`, empty grouped launches), which ran even with no misses.
+
+| Looped decode, 256 tokens, greedy | 262K config | 8K, doorbell forced | Output |
+|---|---:|---:|---|
+| Default (host plans every step, `--pcie-frac 0.18`) | `54.8–55.7 tok/s` | `55.1 tok/s` | reference |
+| `STRATA_VERIFY_DEVICE_HITS=1 --pcie-frac 0` | `57.1–57.3 tok/s` | `57.2 tok/s` | identical |
+| + `STRATA_VERIFY_HITS_SKIP=1` (new: per-step slots, no wait on all-hit steps, fused routing and finish kernels) | **`59.1 tok/s`** | `59.4 tok/s` | identical |
+| + `STRATA_VERIFY_HITS_SHARED_AUX=1` (new: shared gate and router in one GEMV) | **`59.6 tok/s`** | `59.8 tok/s` | identical |
+| Zero-doorbell graph (every expert resident) | — | `61.1 tok/s` | its own rounding |
+
+- `STRATA_VERIFY_HITS_SKIP=1` without the fused kernels only gave `57.2 → 57.9 tok/s`: the waits were short (6.8 µs on average); the launch count was the cost.
+- The new switches are opt-in; with them unset the launches are unchanged.
+
+## 7. Other Measurements (2026-12-08)
+
+- **CPU vs PCIe for expert misses** (looped decode, expert cache cut to 6,891 slots so 0.58 experts per layer step miss): all misses on the CPU (`--pcie-frac 0`) `53.1 tok/s`, about 34 µs of CPU work per expert, mostly hidden behind the GPU. All misses over PCIe (`--pcie-frac 1`) `43.7 tok/s`, about 127 µs per expert, which the GPU waits for. For decode the CPU is the better place for misses.
+- **Serving overhead:** decode through the HTTP server measured client-side matches the engine (`97–99 tok/s` single-pass, `55.3–55.8 tok/s` looped). Sampling costs nothing measurable. The cost is short-prompt prefill: a new ~30-token prompt takes `0.38–0.53 s` to the first token, and a repeated one `0.06 s` (prompt cache).
+- **Startup** (engine alone, `13.9 s` to "session is up", every stage serial): CUDA init `0.8 s`, token embedding `2.2 s` (CPU-bound), loop adapter `1.2 s`, dense weights `2.0 s`, PLE and head `0.9 s`, expert arena into RAM `3.7 s` (disk, `3.2 GiB/s`), expert cache allocation `1.0 s`, VRAM fill `1.9 s` (PCIe, `6 GB/s`).
+- **`STRATA_FAST_START=1` (new, opt-in, uncommitted):** the expert arena read and the loop adapter load run on workers right after the token embedding. The loop adapter's upload uses its own stream beside the dense load. The VRAM fill starts as experts land. PLE's random-read probe is skipped when it would only warn. Same 9,711 slots, same decode output and speed. Time to "session is up":
+
+  | File cache | Default | Fast start |
+  |---|---:|---:|
+  | Mostly cold | `14.5–14.9 s` | `11.3–11.8 s` (first pass) |
+  | Warm, 3 alternating pairs | `11.39 / 11.62 / 12.07 s` | **`10.38 / 10.39 / 10.41 s`** |
+
+  The last 2.7 s are still serial (expert cache allocation `1.0 s`, VRAM fill `1.7 s`). Sizing the cache early estimated 10,240 slots against the 9,711 measured, so the late sizing stays. The gap is about the same unexplained ~0.75 GiB as at 262K context above.
+- **Short prompts, `STRATA_PROMPT_WIDE=1` (new, opt-in, uncommitted):** the server reads a fresh prompt through windows of up to 8 tokens even with `--suffix-draft 0`. Without it the window is 2 tokens (`--spec 2`), and the wide windows came only with suffix drafting on. Decode is unchanged. Time to first token for a fresh ~25-token prompt, 4 requests each:
+
+  | | Single-pass | Looped |
+  |---|---:|---:|
+  | Default | `0.35 s` | `0.58 s` |
+  | `STRATA_PROMPT_WIDE=1` | **`0.24 s`** | **`0.38 s`** |
+
+  Greedy output matched the default for the first ~40 tokens, then took a different near-tie token. The 8-token window rounds differently from the 2-token one.
+- **Expert swapping at 110K context** (looped decode, 1,024 tokens, the 262K config; traced with the new `STRATA_TRACE_SWAPS=FILE`): the K/V took 1,527 slots, so 8,184 of 10,240 experts were in VRAM, and 0.08 experts per layer step ran on the CPU. 435 experts were swapped in over 1,024 tokens. None was evicted again and none came in twice. 107 evicted experts came back a median of ~130 tokens later, which is drift, not ping-pong. With the swap tier off (`--adapt-swaps 0`) the CPU experts doubled (0.09 → 0.15 per layer step), but decode was the same (`49.1` vs `48.8 tok/s`). At this hit rate the swap tier neither helps nor hurts.
+- **CPU expert threads under heavy offload** (expert cache cut to 3,000 slots, `--pcie-frac 0`, 2.1 CPU experts per layer step, looped decode): `--pool-workers 1 / 3 / 7 / 14` give `28.2 / 36.7 / 44.1 / 39.0 tok/s`, with CPU time per token of `18.7 / 10.2 / 5.8 / 6.5 ms`. Seven workers read the expert weights at about 30 GB/s; that figure is estimated from an average blob of about 1.2 MB. A plain AVX2 read test on this laptop peaks at `44.4 GB/s` with 4 threads and settles at about `40 GB/s` with 8–16. One worker is compute-bound (about 10 GB/s against `27.8 GB/s` for a plain single-thread read). Seven workers, one per physical core, are close to the memory ceiling. The SMT siblings (14 workers) are slower.
+- **RAM copy of the experts:** all 10,240 experts stay in pinned RAM. VRAM holds copies, and `release()` does nothing on Windows.

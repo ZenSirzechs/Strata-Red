@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -125,9 +126,12 @@ const LoopAdapter& loop_adapter();
 
 /// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
 /// `num_passes`, and upload FP32 weights + tiny fixed scratch buffers to the current CUDA device.
+/// `before_upload` lets a startup worker wait after loading the checkpoint on the host. The worker uses
+/// its own upload stream when this callback is supplied.
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
                        int64_t n_embd, int64_t hc, std::string& summary, std::string& err, bool cd_thinking = false,
-                       int32_t think_start_id = 248068, int32_t think_end_id = 248069);
+                       int32_t think_start_id = 248068, int32_t think_end_id = 248069,
+                       const std::function<bool()>& before_upload = {});
 
 /// strata_dual_coda_loop_v1 files only: which coda LoRA set to use ("universal" for Ultra / Balanced / GGUF quants,
 /// "compact" for the Compact tier). Call before loop_adapter_load. Default "universal".

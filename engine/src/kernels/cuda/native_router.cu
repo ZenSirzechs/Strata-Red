@@ -294,6 +294,83 @@ __global__ void route_topk_publish(const float* __restrict__ logits, int32_t* __
         *static_cast<volatile uint32_t*>(seq) = ring;
     }
 }
+
+__global__ void route_topk_hits_publish_t1(const float* logits, int32_t* ids, float* weights, const int32_t* res,
+                                          const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                                          int32_t* plan, long long cap, const float4* x, int n4, float4* mapped_x,
+                                          int32_t* mapped_ids, uint8_t* mapped_misses, uint32_t* step, uint32_t* seq,
+                                          uint32_t ring) {
+    constexpr unsigned warp = 0xffffffffu;
+    __shared__ int32_t top[8];
+    __shared__ int misses;
+    const int tid = threadIdx.x;
+    if (tid < 32) {
+        route_logits_row<256, 8>(logits, top, weights, tid);
+        __syncwarp(warp);
+        const int eid = tid < 8 ? top[tid] : -1;
+        const int slot = eid >= 0 ? res[eid] : -1;
+        const unsigned hit_mask = __ballot_sync(warp, slot >= 0);
+        // Match resident_hits_plan: order groups by first occurrence, and keep ranks in order inside a group.
+        unsigned same = 0;
+        if (slot >= 0) {
+#pragma unroll
+            for (int rank = 0; rank < 8; ++rank)
+                if (top[rank] == eid) same |= 1u << rank;
+        }
+        const int first = same != 0 ? __ffs(same) - 1 : 0;
+        const bool leader = slot >= 0 && first == tid;
+        const int packed = leader ? (__popc(same) << 16) | 1 : 0;
+        int sum = packed;
+#pragma unroll
+        for (int d = 1; d < 8; d <<= 1) {
+            const int prev = __shfl_up_sync(warp, sum, d);
+            if (tid >= d) sum += prev;
+        }
+        const int exclusive = sum - packed;
+        const int group_start = __shfl_sync(warp, exclusive, first) >> 16;
+        const int groups = __shfl_sync(warp, sum, 7) & 0xffff;
+        const int hits = __popc(hit_mask);
+        int32_t* start = plan + 4;
+        int32_t* dst = start + cap + 1;
+        int32_t* tok = dst + cap;
+        const long long ptr_off = ((4 + (cap + 1) + 2 * cap) + 1) & ~1ll;
+        auto* ptr = reinterpret_cast<unsigned long long*>(plan + ptr_off);
+        if (leader) {
+            const int group = exclusive & 0xffff;
+            ptr[group] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * blob));
+            start[group] = group_start;
+        }
+        if (slot >= 0) {
+            const int i = group_start + __popc(same & ((1u << tid) - 1));
+            dst[i] = tid;
+            tok[i] = 0;
+        }
+        if (tid < 8) {
+            ids[tid] = eid;
+            mapped_ids[tid] = eid;
+            mapped_misses[tid] = slot < 0;
+        }
+        if (tid == 0) {
+            plan[0] = groups;
+            plan[1] = hits;
+            plan[2] = 0;
+            start[groups] = hits;
+            plan[ptr_off + 4 * cap] = hits;
+            misses = 8 - hits;
+            step[1] = misses;
+        }
+    }
+    __syncthreads();
+    if (misses != 0) {
+        for (int i = tid; i < n4; i += blockDim.x) mapped_x[i] = x[i];
+    }
+    if (misses != 0 || tid < 8) __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *static_cast<volatile uint32_t*>(step) = ring;
+        *static_cast<volatile uint32_t*>(seq) = ring;
+    }
+}
 #endif
 #endif
 bool valid(const void* p, size_t bytes) {
@@ -361,6 +438,20 @@ void native_router_topk_publish(const float* logits, int32_t* ids, float* weight
         route_topk_publish<true><<<1, 128, 0, cs>>>(logits, ids, weights, res, x4, width / 4, mapped_x4, mapped_ids, seq, ring, publish_ns);
     else
         route_topk_publish<false><<<1, 128, 0, cs>>>(logits, ids, weights, res, x4, width / 4, mapped_x4, mapped_ids, seq, ring, nullptr);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+void native_router_topk_hits_publish(const float* logits, int32_t* ids, float* weights, const int32_t* res,
+                                     const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                                     int32_t* plan, long long cap, const float* x, int width, float* mapped_x,
+                                     int32_t* mapped_ids, uint8_t* mapped_misses, uint32_t* step, uint32_t* seq,
+                                     uint32_t ring, void* stream) {
+    const auto cs = static_cast<cudaStream_t>(stream);
+    route_topk_hits_publish_t1<<<1, 128, 0, cs>>>(logits, ids, weights, res, cache_base, slot_off, blob, plan, cap,
+                                                  reinterpret_cast<const float4*>(x), width / 4,
+                                                  reinterpret_cast<float4*>(mapped_x), mapped_ids, mapped_misses,
+                                                  step, seq, ring);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

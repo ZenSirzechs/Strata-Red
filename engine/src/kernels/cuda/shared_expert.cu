@@ -700,6 +700,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
 #endif
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
+    const bool defer_scale = (lfuse & kSharedDeferSigmoidScale) != 0;
 #ifdef STRATA_WITH_LOOP
     const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);
 #endif
@@ -715,7 +716,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     static const bool batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     bool w64_tc_gate_done = false;
-    const bool want_w64_gate = !gate_deferred && native_bf16 && batch && n_tok > 1;
+    const bool want_w64_gate = !gate_deferred && !defer_scale && native_bf16 && batch && n_tok > 1;
 #ifdef STRATA_WITH_LOOP
     const bool w64_tc_ran = !has_sh_lora &&
                             sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
@@ -787,10 +788,10 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
     if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
-        launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
+        if (!defer_scale) launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
     } else if (native_bf16 && n_tok == 1) {
         bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
-        launch_sigmoid_scale_rows(out, g, (int) n_embd, 1, cs);
+        if (!defer_scale) launch_sigmoid_scale_rows(out, g, (int) n_embd, 1, cs);
     } else {
         for (int t = 0; t < n_tok; ++t) {
             if (native_bf16) {
