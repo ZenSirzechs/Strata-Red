@@ -89,12 +89,17 @@ and their limits. Report what you actually measured and label estimates separate
   Strata 0.1.73 source build, Unsloth UD-Q4_K_M Qwen4-35B-A3B (two-shard split, MTP drafter, 262,144-token context);
   decode 143.65 tok/s, first token 0.23 s, prefill 4,078.55/4,414.50 tok/s at 4K/16K, agent-session cache hit 70.67%.
   Speed only — no correctness checks were run.
+
+## Strata Red
+
 - [2026-12-07: RTX 3070 Laptop 16 GB, Ryzen 7 5800H, 64 GB DDR4](bench-results/2026-12-07-community-rtx-3070-laptop-qwen4-35b-a3b-loop/README.md):
-  engine 0.1.75.2 source build, Qwen4-35B-A3B GSQ-RCO IQ3_XXS native pack with a local loop adapter (3 passes), `--kv int8`, the
-  `strata.exe` command line. Six opt-in switches from a fork branch plus a traced expert profile, at a 128K cap: decode 42.8 -> 51.1 tok/s
+  engine 0.1.75.2 source build ([`ZenSirzechs/Strata-Red`](https://github.com/ZenSirzechs/Strata-Red)),
+  [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (`IQ3_XXS` native pack) with
+  `ZenSirzechs` experimental `looped-qwen4-exp-v1` loop adapter (`ckpt_best.safetensors`, step 40, 3 passes), `--kv int8`, the
+  `strata.exe` command line. Six opt-in switches plus a traced expert profile, at a 128K cap: decode 42.8 -> 51.1 tok/s
   on held-out prompts (+19%), and after a 64K prompt 40.5 -> 47.6 tok/s with the prompt read in 32.7 s instead of 57.9 s. At an 8K cap
   decode 52.8 -> 60.1 tok/s with the same tokens. One of the switches, which reads the prompt with a single pass of the loop, raises
-  next-token loss by 0.6-0.8%. Also lists the variants that gave nothing.
+  next-token loss by 0.6-0.8%. Also lists the variants that gave nothing. Directed by ZenSirzechs (owner), implemented by Opus and Gemini.
 
 ## Run the standard benchmark
 

@@ -1,6 +1,6 @@
 # Community benchmark: Qwen4-35B-A3B with the loop adapter on an RTX 3070 Laptop 16 GB
 
-Measured on 2026-12-07 by ZenSirzechs, with the `strata.exe` command line (not the server). The aim was faster decode and prompt reading
+Measured on 2026-12-07 by ZenSirzechs (directed by owner, implemented by Opus and Gemini), with the `strata.exe` command line (not the server). The aim was faster decode and prompt reading
 at 128K-256K context on a laptop, with the loop adapter on (core layers 12-27 run three times). Six opt-in switches were written for this
 and measured here. They are not in main: they are on the branch
 [`perf/gr-iq-fast-decode`](https://github.com/ZenSirzechs/Strata-Red/tree/perf/gr-iq-fast-decode) (`ed6c7ea99`) of the fork
@@ -21,10 +21,10 @@ and measured here. They are not in main: they are on the branch
 
 ## Model and configuration
 
-- Qwen4-35B-A3B, GSQ-RCO IQ3_XXS GGUF in two shards (15.5 GB + 21.8 GB), converted to a native-experts pack (`trunk40-GSQ-RCO-IQ3_XXS.gguf`,
+- Model source: [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (`IQ3_XXS` GGUF in two shards, 15.5 GB + 21.8 GB), converted to a native-experts pack (`trunk40-GSQ-RCO-IQ3_XXS.gguf`,
   15.1 GB, plus `pack-GSQ-RCO-IQ3_XXS`). 40 layers, 256 experts, 8 routed. The PLE comes from the second shard.
-- Loop adapter: a local `looped-qwen4-exp-v1` checkpoint (step 40, 26.1 M parameters, SHA-256 `ba5ee7d8…e20f`), core layers 12-27,
-  `--loop-passes 3`. It is not published.
+- Loop adapter source: `ZenSirzechs` experimental `looped-qwen4-exp-v1` checkpoint (`ckpt_best.safetensors`, step 40, 26.1 M parameters, sparse `mixer_layers: [15, 19, 23, 27]`, `delta_rms_match`, `s_hat_mode: rms_match`, SHA-256 `ba5ee7d8…e20f`), core layers 12-27,
+  `--loop-passes 3`.
 - Expert profiles (40 x 256, 81,944 bytes each):
   - `expert-profile-40x256.bin` (SHA-256 `2d2b771d…292c`): the profile used before. It lists the experts in id order, so it does not rank them by use.
   - `expert-profile-40x256-loop-traced.bin` (SHA-256 `757dd93c…b54d`): built for this report with
