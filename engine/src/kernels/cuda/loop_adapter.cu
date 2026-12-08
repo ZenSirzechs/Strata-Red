@@ -263,27 +263,71 @@ struct LoopAdapterStore {
     float* d_ws_rms = nullptr;       // [kChunkTok, hc]
     float* d_zero = nullptr;         // [hc_dim] zeros (the dual-coda mixer has no delta_kappa term)
 
-    void* alloc_dev(size_t bytes, std::string& err) {
-        void* p = nullptr;
-        const cudaError_t e = cudaMalloc(&p, bytes);
-        if (e != cudaSuccess) {
-            err = std::string("loop_adapter: cudaMalloc failed (") + std::to_string(bytes >> 20) + " MiB): " +
-                  cudaGetErrorString(e);
-            return nullptr;
+    struct UploadSlab {
+        uint8_t* dev = nullptr;
+        size_t cap = 0;
+        size_t used = 0;
+        std::vector<uint8_t> host;
+    };
+    std::vector<UploadSlab> slabs;
+
+    void* alloc_dev_slice(size_t bytes, std::string& err, size_t* out_slab = nullptr, size_t* out_off = nullptr) {
+        const size_t aligned = (bytes + 15u) & ~size_t(15u);
+        const size_t need = aligned > 0 ? aligned : 16u;
+        if (slabs.empty() || slabs.back().used + need > slabs.back().cap) {
+            const size_t slab_cap = std::max<size_t>(size_t(32) << 20, need);
+            void* p = nullptr;
+            const cudaError_t e = cudaMalloc(&p, slab_cap);
+            if (e != cudaSuccess) {
+                err = std::string("loop_adapter: cudaMalloc failed (") + std::to_string(slab_cap >> 20) + " MiB): " +
+                      cudaGetErrorString(e);
+                return nullptr;
+            }
+            dev_allocs.push_back(p);
+            UploadSlab s;
+            s.dev = static_cast<uint8_t*>(p);
+            s.cap = slab_cap;
+            s.used = 0;
+            slabs.push_back(std::move(s));
         }
-        dev_allocs.push_back(p);
-        return p;
+        UploadSlab& cur = slabs.back();
+        const size_t off = cur.used;
+        cur.used += need;
+        if (out_slab) *out_slab = slabs.size() - 1;
+        if (out_off) *out_off = off;
+        return cur.dev + off;
+    }
+
+    void* alloc_dev(size_t bytes, std::string& err) {
+        return alloc_dev_slice(bytes, err);
     }
 
     float* upload_f32(const std::vector<float>& v, std::string& err) {
-        float* p = static_cast<float*>(alloc_dev(v.size() * sizeof(float), err));
+        const size_t bytes = v.size() * sizeof(float);
+        size_t slab_idx = 0, off = 0;
+        float* p = static_cast<float*>(alloc_dev_slice(bytes, err, &slab_idx, &off));
         if (!p) return nullptr;
-        const cudaError_t e = cudaMemcpy(p, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice);
-        if (e != cudaSuccess) {
-            err = std::string("loop_adapter: cudaMemcpy failed: ") + cudaGetErrorString(e);
-            return nullptr;
+        if (bytes > 0) {
+            UploadSlab& s = slabs[slab_idx];
+            if (s.host.empty()) s.host.reserve(s.cap);
+            if (s.host.size() < off + bytes) s.host.resize(off + bytes, 0);
+            std::memcpy(s.host.data() + off, v.data(), bytes);
         }
         return p;
+    }
+
+    bool flush_uploads(std::string& err) {
+        for (UploadSlab& s : slabs) {
+            if (!s.host.empty()) {
+                const cudaError_t e = cudaMemcpy(s.dev, s.host.data(), s.host.size(), cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) {
+                    err = std::string("loop_adapter: cudaMemcpy failed: ") + cudaGetErrorString(e);
+                    return false;
+                }
+                std::vector<uint8_t>().swap(s.host);
+            }
+        }
+        return true;
     }
 
     void reset() {
@@ -299,6 +343,7 @@ struct LoopAdapterStore {
             for (void* p : dev_allocs) cudaFree(p);
         }
         dev_allocs.clear();
+        slabs.clear();
         we = WorkspaceEntryDev{};
         mixers.clear();
         core_loras.clear();
@@ -852,6 +897,10 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
 
 // Fixed scratch buffers + cuBLAS handle (shared by both adapter formats).
 bool finish_store(LoopAdapterStore& st, LoopAdapter& cfg, int total_hooks, int max_in_dim, std::string& err) {
+    if (!st.flush_uploads(err)) {
+        st.reset();
+        return false;
+    }
     st.max_f16_in_dim = max_in_dim;
     st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
     st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
