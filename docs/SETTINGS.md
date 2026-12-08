@@ -546,6 +546,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SUFFIX_DIGIT0` | number | NVIDIA and AMD | - |
 | `STRATA_SUFFIX_SHADOW` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_SUFFIX_V2` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_SUFFIX_V3` | on / off | NVIDIA and AMD | - |
 | `STRATA_SYCL_BMG_EXPERT_WINDOW` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GEMM_STAGE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_NO_XMX` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
