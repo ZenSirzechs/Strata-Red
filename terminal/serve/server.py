@@ -370,7 +370,7 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
+from serve.structured import StructuredOutputError, format_grammar, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -5949,8 +5949,9 @@ class Service:
         return {
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
-            "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
-                                  "constrained_decoding": False, "stream_buffered": True},
+            "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar" if getattr(self.engine, "can_grammar", True) else "prompt_and_validate",
+                                  "constrained_decoding": bool(getattr(self.engine, "can_grammar", True)),
+                                  "stream_buffered": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -6498,6 +6499,28 @@ class Service:
             if validate is None:
                 raise ValueError("grammar requires the q4_lite engine without batch slots")
             validate(wire)
+
+    def format_grammar_req(self, req: dict, response_format, cancel: threading.Event, allow: bool = True) -> dict:
+        """json_object / json_schema as a grammar: the request with its `grammar` set to the format's GBNF, so the
+        engine keeps every token inside the format (the same path as a client's own `grammar`). The reply then runs
+        with thinking off: the grammar applies from the first token. The request is returned as it was when there is
+        nothing to constrain, the engine has no grammar decoder, the reply may call a tool (`allow` False: a grammar
+        would forbid the call), or the engine refuses the grammar; the format is then prompted and validated."""
+        wire = format_grammar(response_format)
+        if wire is None:
+            return req
+        if req.get("grammar") is not None:
+            raise ValueError("grammar cannot be combined with response_format or json_schema")
+        if not allow or not getattr(self.engine, "can_grammar", False):
+            return req
+        probe = {**req, "grammar": wire}
+        try:
+            self.validate_grammar_request(probe, cancel)
+        except ValueError as e:
+            print(f"[strata] response_format: the engine refused the grammar ({e}); "
+                  f"the reply is prompted and validated instead", flush=True)
+            return req
+        return probe
 
     def validate_loop_request(self, req: dict) -> None:
         """Check per-request ``loop_passes`` against the loaded engine's ``INFO loop_passes`` before sending a request."""
@@ -7738,10 +7761,11 @@ def completion_collect(chunks, is_llamacpp: bool = False) -> dict:
     return out
 
 
-def structured_chunks(chunks, validator):
+def structured_chunks(chunks, validator, partial_ok=False):
     """Buffer structured streams so a client never receives unvalidated content.  A turn that calls a tool is not the
     final answer: from its first call on, what was held goes out as it is and the rest streams unchecked, as
-    /v1/responses does."""
+    /v1/responses does. `partial_ok`: the reply was decoded under a grammar, so one cut off by the token limit goes out
+    as the partial text it is (finish_reason "length"), not as an error."""
     buffered = []
     heartbeat = time.monotonic()
     try:
@@ -7764,6 +7788,9 @@ def structured_chunks(chunks, validator):
             return
         result = openai_collect(buffered)
         choice = result["choices"][0]
+        if partial_ok and choice["finish_reason"] == "length":
+            yield from buffered
+            return
         content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
         # logprobs: the entries spell what the model wrote, which this function replaces with the
         # canonical JSON.  `_structured_logprobs` gives back the form the tokens spell, or None.
@@ -7786,8 +7813,9 @@ def structured_chunks(chunks, validator):
         chunks.close()
 
 
-def structured_completion_chunks(chunks, validator):
-    """Validate the whole raw completion before sending its JSON text."""
+def structured_completion_chunks(chunks, validator, partial_ok=False):
+    """Validate the whole raw completion before sending its JSON text. `partial_ok`: decoded under a grammar, so a
+    reply cut off by the token limit goes out as the partial text it is (stop_type "limit")."""
     buffered = []
     try:
         heartbeat = time.monotonic()
@@ -7800,6 +7828,10 @@ def structured_completion_chunks(chunks, validator):
                 buffered.append(chunk)
         result = completion_collect(buffered, is_llamacpp=True)
         finish = "length" if result.get("stopped_limit") else "stop"
+        if partial_ok and finish == "length":
+            yield {"content": result["content"], "stop": False}
+            yield {**result, "content": ""}
+            return
         content = validated_json(result["content"], validator, finish)
         yield {"content": content, "stop": False}
         yield {**result, "content": ""}
@@ -9205,6 +9237,9 @@ def make_handler(svc: Service):
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            # json_object / json_schema ride the grammar path (thinking off); with a `grammar` of its own it is a 400
+            req = svc.format_grammar_req(req, req.get("response_format"), cancel,
+                                         allow=not (tools or force or use_mcp))
             svc.validate_grammar_request(req, cancel)
             if req.get("grammar") is not None:
                 if force or use_mcp:
@@ -9218,7 +9253,7 @@ def make_handler(svc: Service):
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
             if validator is not None:
-                chunks = structured_chunks(chunks, validator)
+                chunks = structured_chunks(chunks, validator, partial_ok=req.get("grammar") is not None)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
@@ -9287,6 +9322,7 @@ def make_handler(svc: Service):
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             prompt = req.get("prompt", "")
             validator = None
+            schema_format = None
             prompt_text = ""
             if isinstance(prompt, str):
                 prompt_text = prompt
@@ -9304,10 +9340,9 @@ def make_handler(svc: Service):
             if not ids:
                 raise ValueError("prompt cannot be empty")
             if is_llamacpp and req.get("json_schema") is not None:
+                schema_format = {"type": "json_schema", "json_schema": {"name": "completion", "schema": req["json_schema"]}}
                 messages, validator = prepare_format(
-                    {"type": "json_schema", "json_schema": {"name": "completion", "schema": req["json_schema"]}},
-                    [{"role": "user", "content": prompt_text or svc.tok.decode(ids)}],
-                )
+                    schema_format, [{"role": "user", "content": prompt_text or svc.tok.decode(ids)}])
                 ids = svc.encode_prompt(messages, None, {"enable_thinking": False})
             svc.load()
             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
@@ -9340,10 +9375,12 @@ def make_handler(svc: Service):
                 max_new = max(1, room)
             cancel = threading.Event()
             self._watch_client(cancel)
+            if validator is not None:
+                req = svc.format_grammar_req(req, schema_format, cancel)
             svc.validate_grammar_request(req, cancel)
             chunks = completion_chunks(svc, req, ids, max_new, cancel, is_llamacpp=is_llamacpp, prompt_text=prompt_text)
             if validator is not None:
-                chunks = structured_completion_chunks(chunks, validator)
+                chunks = structured_completion_chunks(chunks, validator, partial_ok=req.get("grammar") is not None)
             chunks = self._capture(chunks, "llamacpp" if is_llamacpp else "completions")
             if not req.get("stream"):
                 return self._json(200, completion_collect(chunks, is_llamacpp=is_llamacpp))
@@ -9562,6 +9599,14 @@ def make_handler(svc: Service):
                 svc.validate_loop_request(req)
             except ValueError as e:
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
+            # a text.format json_object / json_schema rides the grammar path when the answer cannot be a tool call;
+            # the reply then runs with thinking off (the grammar applies from the first token)
+            try:
+                req = svc.format_grammar_req(req, responses_api.text_format(req), cancel, allow=not tools)
+            except ValueError as e:
+                raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+            if req.get("grammar") is not None:
+                kw = {**kw, "enable_thinking": False}
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
             # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
@@ -9580,6 +9625,8 @@ def make_handler(svc: Service):
             except ValueError as e:                          # too long for the context, an image without vision
                 raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
                     from None
+            if req.get("grammar") is not None:
+                thinking = False
             if svc.codex_compaction_cache:
                 responses_api.prompt_made(req, shown)
             _debug_req("responses", req, messages, tools, max_new, thinking, len(ids))

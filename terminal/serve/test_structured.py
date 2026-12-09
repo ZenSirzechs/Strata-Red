@@ -134,6 +134,76 @@ class Structured(unittest.TestCase):
         # Plain text callers retain normal streaming, without a JSON validation gate.
         self.assertEqual(self.chat("Prose.", response_format={"type": "text"})[0], 200)
 
+    def grammar_engine(self, script):
+        """A mock that, like the q4_lite engine, takes a grammar: the grammar a request ends up with is kept."""
+        engine = self.engine = self.svc.engine = MockEngine(self.tok, script, max_context=16384)
+        engine.can_grammar = True
+        engine.checked = []
+        engine.validate_grammar = lambda wire: engine.checked.append(bytes.fromhex(wire).decode())
+        return engine
+
+    def test_formats_ride_the_grammar_path_when_the_engine_has_one(self):
+        engine = self.grammar_engine('{"a":1}')
+        schema = object_schema({"a": {"type": "integer"}})
+        fmt = {"type": "json_schema", "json_schema": {"name": "o", "strict": True, "schema": schema}}
+        self.assertEqual(self.chat(response_format=fmt)[0], 200)
+        self.assertTrue(engine.checked[-1].startswith("root ::= "))
+        self.assertIn('"\\"a\\""', engine.checked[-1])
+        self.assertEqual(self.chat(response_format={"type": "json_object"})[0], 200)
+        self.assertIn("object", engine.checked[-1])
+        code, reply = self.request("/completion", {"prompt": "n:", "n_predict": 50, "json_schema": schema})
+        self.assertEqual((code, reply["content"], reply["stop_type"]), (200, '{"a":1}', "eos"))
+        self.assertIn('"\\"a\\""', engine.checked[-1])
+        self.assertEqual(self.chat(response_format={"type": "text"})[0], 200)
+        count = len(engine.checked)
+        self.assertEqual(self.chat(response_format={"type": "text"})[0], 200)
+        self.assertEqual(len(engine.checked), count)               # no grammar for plain text
+        self.assertEqual(self.request("/v1/status")[1]["structured_output"]["method"], "grammar")
+
+    def test_a_grammar_and_a_format_together_are_a_400(self):
+        self.grammar_engine('{"a":1}')
+        for fmt in ({"type": "json_object"}, FORMAT):
+            code, reply = self.chat(response_format=fmt, grammar='root ::= "x"')
+            self.assertEqual(code, 400)
+            self.assertIn("grammar", reply["error"]["message"])
+        code, _ = self.request("/completion", {"prompt": "n:", "json_schema": {"type": "object"}, "grammar": 'root ::= "x"'})
+        self.assertEqual(code, 400)
+
+    def test_a_grammar_reply_cut_by_the_limit_is_a_200_not_a_502(self):
+        self.grammar_engine('{"a":"long text that does not end"')
+        fmt = {"type": "json_object"}
+        code, reply = self.chat(response_format=fmt, max_tokens=5)
+        self.assertEqual((code, reply["choices"][0]["finish_reason"]), (200, "length"))
+        self.assertTrue(reply["choices"][0]["message"]["content"].startswith('{"a"'))
+        _, raw = self.chat(response_format=fmt, max_tokens=5, stream=True)
+        self.assertIn('"finish_reason": "length"', raw)
+        self.assertNotIn("structured_output_failed", raw)
+        code, reply = self.request("/completion", {"prompt": "n:", "n_predict": 5, "json_schema": {"type": "object"}})
+        self.assertEqual((code, reply["stop_type"]), (200, "limit"))
+        self.assertTrue(reply["content"].startswith('{"a"'))
+
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
+    def test_a_finished_grammar_reply_that_breaks_an_unenforced_keyword_is_still_a_502(self):
+        self.grammar_engine('{"n":1}')
+        schema = {"type": "object", "properties": {"n": {"type": "integer", "minimum": 5}}, "required": ["n"]}
+        code, reply = self.chat(response_format={"type": "json_schema", "json_schema": {"name": "o", "schema": schema}})
+        self.assertEqual((code, reply["error"]["code"]), (502, "structured_output_failed"))
+
+    def test_responses_text_format_rides_the_grammar_path(self):
+        engine = self.grammar_engine('{"a":1}')
+        code, reply = self.request("/v1/responses", {"input": "hi", "text": {"format": {"type": "json_object"}}})
+        self.assertEqual((code, reply["status"]), (200, "completed"))
+        self.assertEqual(len(engine.checked), 1)
+        code, reply = self.request("/v1/responses", {"input": "hi", "max_output_tokens": 3,
+                                                       "text": {"format": {"type": "json_object"}}})
+        self.assertEqual(code, 200)
+
+    def test_tools_keep_the_prompted_path(self):
+        engine = self.grammar_engine(json.dumps(STORY))
+        code, _ = self.chat(tools=EXEC)
+        self.assertEqual(code, 200)
+        self.assertEqual(engine.checked, [])               # a grammar would forbid the tool call
+
     def test_latex_escape_repair_is_opt_in_and_only_after_a_strict_failure(self):
         # #2893: \alpha is not a JSON escape. Off by default: still a 502. On: one retry after the strict parse failed.
         bad = r'{"answer":"the angle \alpha and \gamma_0"}'

@@ -608,8 +608,21 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   there a call for an undeclared name is returned as a `tool_use`: Claude Code runs it, where text ended the turn.
 - JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
   must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
-  work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained
-  decoding, with one generation per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
+  work and remote ones are refused. When the engine decodes with a grammar (the q4_lite engine without batch slots), the
+  schema, or "any JSON object" for `json_object`, is turned into a grammar and the engine keeps every token inside it, so the
+  reply cannot drift from the schema. The same goes for the top-level `json_schema` on `/completion` and `text.format` on
+  `/v1/responses`. The grammar applies from the first token, so such a reply runs with thinking off. It covers `type`,
+  `properties` (written in the schema's order; only the listed keys), `required`, `enum`, `const`, string `minLength` and
+  `maxLength`, `items` with `minItems` and `maxItems`, nested values, `anyOf`/`oneOf`, and local `$ref`. It allows at most one
+  space or newline between tokens. Keywords it cannot express (`pattern`, `format`, numeric bounds and the like) are not
+  enforced by the grammar; the validation below still checks them. A reply that hits the token limit comes back as **200**
+  with the partial text and `finish_reason: "length"` (`stop_type: "limit"` on `/completion`), never as an error. A request
+  that also has its own `grammar` is a 400. A request with tools, an engine without a grammar decoder, or a schema whose
+  grammar is over 64 KB keeps the older way: schema prompting followed by server validation, with one generation per
+  request. Measured on an RTX 3070 Laptop GPU, `strata-unbound-iq3_xxs-loop`, no thinking: a schema with an enum key and a
+  string capped at 5 characters, asked for a long paragraph about the sea, answered in 1.0 to 1.2 s (18 tokens) and kept the
+  enum and the cap; a schema that needs 50 strings of 40 or more characters stopped at 30 tokens after 0.4 to 0.7 s with
+  `length`. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
   without it the answer is only checked to be one JSON object. Malformed output returns **502** with
   `error.code: structured_output_failed`, an invalid schema **400**. JSON formats combined with tools or MCP are refused.
   Streaming buffers the answer and emits content only after validation. Math answers often hold LaTeX such as `\alpha`, which is
@@ -1039,7 +1052,7 @@ endpoints are refused with an error that says so.
 | `tool_choice` | `"none"` hides the tools; anything else lets the model choose (it cannot be forced) |
 | `reasoning.effort` | `none`/`minimal`, `low`, `medium`, `high`/`xhigh`; without it the config's `reasoning_effort`, else the model's default |
 | `max_output_tokens` | The output cap, thinking included. Running out ends the response `incomplete`. `0` and `-1` (or leaving it out) mean no cap, as for `max_tokens`; anything below `-1` is a 400 |
-| `text.format` | `json_schema` and `json_object` use the JSON formats above (checked, not constrained) |
+| `text.format` | `json_schema` and `json_object` use the JSON formats above (grammar-constrained when the engine has a grammar decoder and the request has no tools, then checked) |
 | `client_metadata["x-codex-turn-metadata"]` thread-title request | Opt-in `"codex_thread_titles": true`: answered without the engine as `{"title": "<the user's line, cut to 36 characters>"}` so the conversation keeps the prompt cache |
 
 The final event (`response.completed` or `response.incomplete`) and a non-streaming reply carry the same top-level `timings` object as

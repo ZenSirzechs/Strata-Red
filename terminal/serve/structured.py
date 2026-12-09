@@ -1,7 +1,14 @@
-"""JSON response formats at the HTTP boundary: prompt once, validate before delivery.
+"""JSON response formats at the HTTP boundary: constrain decoding, then validate before delivery.
 
-The native engine has no grammar decoder. Failed generations are errors, never
-silently retried or returned as successful structured output.
+On an engine that decodes with a grammar, json_object and json_schema are turned into a GBNF grammar
+(json_schema_grammar.py, see format_grammar below) and ride the same path as a request's own `grammar`: the engine
+keeps every token inside the schema, so a reply cannot drift. While that grammar is active the reply runs with thinking
+off (the grammar applies from the first token). A reply that hits the token limit is returned as the partial text it
+is (finish_reason "length"), never as an error.
+Without a grammar decoder (or when the reply may call a tool, or the grammar is too big for the engine) the format is
+prompted once and the whole reply is validated before delivery. Failed generations are errors, never
+silently retried or returned as successful structured output. The grammar cannot express every keyword (pattern, format,
+numeric bounds ...), so a finished reply is validated either way, and a failure there is still an error.
 
 `jsonschema` is optional (no new hard dependency of the server): json_object needs only the standard library, and
 json_schema is checked against its schema when the package is installed - without it, only that the answer is one
@@ -9,6 +16,8 @@ JSON object, and the server says so once.
 """
 import json
 import threading
+
+from serve.json_schema_grammar import JSON_OBJECT_GBNF, SchemaGrammarError, schema_to_gbnf
 
 
 class StructuredOutputError(RuntimeError):
@@ -118,6 +127,31 @@ def _only_objects(node, root, refs=()):
             return True
     branches = node.get("allOf")
     return isinstance(branches, list) and any(_only_objects(b, root, refs) for b in branches)
+
+
+GRAMMAR_MAX_BYTES = 65536          # the engine's limit on a grammar (grammar_wire in server.py)
+
+
+def format_grammar(response_format):
+    """The GBNF grammar for a response_format that prepare_format accepted: any JSON object for json_object, the
+    schema's grammar for json_schema. None for no format, text, or a grammar over the engine's size limit (the format
+    is then prompted and validated as before). Call after prepare_format, which has checked the shape."""
+    if not isinstance(response_format, dict):
+        return None
+    kind = response_format.get("type")
+    if kind == "json_object":
+        return JSON_OBJECT_GBNF
+    if kind != "json_schema":
+        return None
+    try:
+        grammar = schema_to_gbnf(response_format["json_schema"]["schema"])
+    except SchemaGrammarError as exc:
+        raise ValueError(f"invalid response_format schema: {exc}") from exc
+    if len(grammar.encode("utf-8")) > GRAMMAR_MAX_BYTES:
+        print("[strata] response_format json_schema: the grammar is over the engine's size limit; "
+              "the reply is prompted and validated instead", flush=True)
+        return None
+    return grammar
 
 
 def prepare_format(response_format, messages, with_tools=False):
