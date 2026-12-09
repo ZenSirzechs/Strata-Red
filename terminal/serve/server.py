@@ -7234,6 +7234,9 @@ class Service:
                 self._terminal_event_locked(request_id, event, finish)
             if emb:
                 Path(emb).unlink(missing_ok=True)
+        # a completed grammar ends the reply in the engine without a stop token: its DONE says "stop" (llama.cpp: eos)
+        if grammar_active and finish == "length" and (getattr(self.engine, "last", None) or {}).get("finish") == "stop":
+            finish = "stop"
         if not parser_done:
             for ev in cut(parser.finish(finish)):
                 answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")

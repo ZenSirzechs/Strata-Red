@@ -25907,8 +25907,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-            if (grammar_on && std::strcmp(finish, "length") == 0 && !req_grammar.accepting())
-                grammar_error = "token limit reached before the grammar accepted the output";
+            // a grammar request that reaches its token limit first returns its partial text with finish "length", as
+            // llama.cpp does (stop_type "limit"): only a grammar error proper ends it with ERR.  A grammar that completed
+            // ended the reply itself, whichever decode loop saw it: "stop" (stop_type "eos"), not "length"
+            if (grammar_on && req_grammar.complete() && std::strcmp(finish, "length") == 0) finish = "stop";
             if (!grammar_error.empty()) std::printf("ERR grammar: %s\n", grammar_error.c_str());
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
