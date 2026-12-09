@@ -23775,6 +23775,22 @@ int main(int argc, char** argv) {
                 }
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+                // STRATA_PROMPT_END_CHECKPOINT=1 (opt-in): the cut before the last prompt token is checkpointed too, as the
+                // rotating tail kind.  The recurrent layers cannot step back, and the parked copy ends past the prompt (its
+                // reply follows), so the same prompt sent again (a resample) was read in full; with this it reads one token.
+                static const bool prompt_end_ckpt = [] {
+                    const char* e = std::getenv("STRATA_PROMPT_END_CHECKPOINT");
+                    return e != nullptr && std::atoi(e) != 0;
+                }();
+                if (prompt_end_ckpt && req_ckpt && to == n - 1 && to > read_from + 256 && to != turn_at && to != root_at &&
+                    to != message_at && to != pin_at && !checkpoint_at(to, nullptr, true)) {
+                    if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {
+                        std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
+                        return 1;
+                    }
+                    std::fprintf(stderr, "strata serve: prompt-end checkpoint at %lld skipped: its state could not be copied "
+                                         "out; the request goes on without it\n", (long long) to);
+                }
                 if (trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
