@@ -9,6 +9,7 @@ using strata::prefill::loan_rules::walk_chunk;
 using strata::prefill::loan_rules::tail_need;
 using strata::prefill::loan_rules::tail_layout;
 using strata::prefill::loan_rules::segment_tail;
+using strata::prefill::loan_rules::segment_tail_split;
 using strata::prefill::loan_rules::reuse_ok;
 using strata::prefill::loan_rules::next_tail;
 
@@ -96,6 +97,24 @@ int main() {
                 CHECK(lay <= (floor > 1 ? floor - 1 : 0));
                 CHECK(segment_tail(t, c, floor) == lay);
             }
+    // STRATA_LOOP_PREFILL_FAST cuts the read split_tail tokens before its end: the split layout must cover every chunk
+    // of both parts (brute force), and with no split it is segment_tail().  The reported case: 117,033 tokens in chunks
+    // of 4,036 with a 1,024 tail cut 3,001 + 1,024 where the unsplit read's last chunk was a full one (tail 0).
+    for (int64_t t = 1; t <= 9000; t += 37)
+        for (int64_t c : {256, 1024, 3072, 4036, 4096})
+            for (int64_t st : {-1, 0, 1, 512, 1024, 5000}) {
+                const int64_t floor = 3072;
+                const int64_t lay = segment_tail_split(t, c, floor, st);
+                if (st <= 0) CHECK(lay == segment_tail(t, c, floor));
+                const int64_t cut = st > 0 && t > st ? t - st : t;
+                for (int64_t at = 0; at < t;) {
+                    const int64_t end = at < cut ? cut : t;
+                    const int64_t len = end - at < c ? end - at : c;
+                    if (len < floor && c >= floor) CHECK(len <= lay);
+                    at += len;
+                }
+            }
+    CHECK(segment_tail(117033, 4036, 3072) == 0 && segment_tail_split(117033, 4036, 3072, 1024) == 3071);
     // the grid: 904 -> 1,024; clamped to today's floor - 1
     CHECK(tail_layout(904, 3584) == 1024 && tail_layout(1, 3584) == 256 && tail_layout(1023, 1024) == 1023);
     CHECK(tail_layout(0, 3584) == 0 && tail_layout(5, 1) == 0);

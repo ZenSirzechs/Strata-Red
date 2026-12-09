@@ -22620,13 +22620,20 @@ int main(int argc, char** argv) {
                     (pf_plan_chunk <= 0 || pf_plan_chunk >= o.prefill_chunk))
                     pf_declined_eq = strata::prefill::equal_cut::declined_equal(tokens, o.prefill_chunk,
                                                                                 strata::prefill::Prefill::stream_all_min_tokens());
+                // STRATA_LOOP_PREFILL_FAST cuts a looped read before its last loop_prefill_fast_tail() tokens (prefill.cpp
+                // chunk_len): the lent tail must fit that cut too, or the short chunk before it overruns the layout
+                const int64_t lpf_split_tail = [] {
+                    const int64_t ft = strata::kernels::loop_prefill_fast_tail();
+                    const auto& la = strata::kernels::loop_adapter();
+                    return ft >= 0 && la.loaded() && la.num_passes > 1 ? (ft == 0 ? (int64_t) 1 : ft) : (int64_t) -1;
+                }();
                 if (eq_one_gpu) {
                     const int64_t want_today = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, false));
                     if (want_full != want_today && pf_parts[0].first >= 0) {
                         const int64_t floor_eq = strata::prefill::Prefill::stream_all_min_tokens();
                         auto tail_eq = [&](int64_t w) -> int64_t {
                             return tail_loan_on && strata::prefill::Prefill::tail_matters(w, srcp != nullptr)
-                                       ? strata::prefill::loan_rules::segment_tail(tokens, w, floor_eq) : -1;
+                                       ? strata::prefill::loan_rules::segment_tail_split(tokens, w, floor_eq, lpf_split_tail) : -1;
                         };
                         // after a tail-0 scan only at or below 0.1.39's chunk: today's cut above it would carve the short tail the
                         // scan did not count (fit_out_rule.hpp today_cut_ok)
@@ -22693,7 +22700,7 @@ int main(int argc, char** argv) {
                         // chunk stays (loan_rules::next_tail), the need of the moment otherwise
                         auto tail_for = [&](int64_t w) -> int64_t {
                             if (!tail_ok || !Prefill::tail_matters(w, srcp != nullptr)) return -1;
-                            return lr::next_tail(p.sp->chunk(), p.sp->layout_tail(), w, lr::segment_tail(tokens, w, floor_t), floor_t);
+                            return lr::next_tail(p.sp->chunk(), p.sp->layout_tail(), w, lr::segment_tail_split(tokens, w, floor_t, lpf_split_tail), floor_t);
                         };
                         tail_p = tail_for(want_p);
                         int64_t need_p = part_slots(p, want_p, tail_p);

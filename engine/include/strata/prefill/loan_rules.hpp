@@ -53,6 +53,20 @@ constexpr int64_t segment_tail(int64_t tokens, int64_t chunk, int64_t floor) {
     return tail_layout(tail_need(tokens, chunk, floor), floor);
 }
 
+/// segment_tail() for a read that may also be cut `split_tail` tokens before its end (STRATA_LOOP_PREFILL_FAST: the
+/// chunks stop at tokens - split_tail and the last split_tail tokens are chunks of their own).  The need is the larger
+/// of the unsplit read's and both parts', so the layout fits however the read is cut (a split that does not happen
+/// costs at most a larger tail, never an overrun).  split_tail <= 0: segment_tail().
+constexpr int64_t segment_tail_split(int64_t tokens, int64_t chunk, int64_t floor, int64_t split_tail) {
+    int64_t need = tail_need(tokens, chunk, floor);
+    if (split_tail > 0 && tokens > split_tail) {
+        const int64_t a = tail_need(tokens - split_tail, chunk, floor), b = tail_need(split_tail, chunk, floor);
+        if (a > need) need = a;
+        if (b > need) need = b;
+    }
+    return tail_layout(need, floor);
+}
+
 /// The tail a lend carves a layout with, given the layout that is in place: GROW-ONLY while the layout's chunk stays.
 /// `layout_chunk` / `layout_tail`: the layout now laid out (a tail of -1: carved with today's floor - 1, i.e. never sized
 /// by a segment: the start-up layout, or the way-back switch); `want`: the chunk this segment's loan is for; `need`: its
