@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -20,7 +21,11 @@ static int failed = 0;
 
 namespace {
 
-constexpr const char* kPack = "E:/AI/models/strata-q4-lite/pack-GSQ-RCO-IQ3_XXS";
+// A Qwen4 pack folder; set STRATA_TEST_QWEN4_PACK to point at one. Without it the test is skipped.
+const char* qwen4_pack() {
+    const char* env = std::getenv("STRATA_TEST_QWEN4_PACK");
+    return env && *env ? env : "";
+}
 constexpr int64_t kVocab = 248320;
 const std::array<int64_t, 2> kEos{248046, 248044};
 
@@ -61,15 +66,16 @@ int32_t find_piece(const GrammarVocabulary& vocab, std::string_view bytes) {
 }  // namespace
 
 int main() {
-    if (!std::filesystem::exists(std::string(kPack) + "/tokenizer/token_type.json")) {
+    const char* kPack = qwen4_pack();
+    if (!*kPack || !std::filesystem::exists(std::string(kPack) + "/tokenizer/token_type.json")) {
         std::printf("SKIP grammar_test: vocabulary pack not found at %s\n", kPack);
-        return 0;
+        return 77;
     }
     GrammarVocabulary vocab;
     std::string error;
     if (!vocab.load(kPack, kVocab, error)) {
         std::printf("SKIP grammar_test: cannot load vocabulary: %s\n", error.c_str());
-        return 0;
+        return 77;
     }
 
     // Grammars that must parse.
