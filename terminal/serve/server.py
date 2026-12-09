@@ -907,6 +907,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_dry = False
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -994,6 +995,8 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_grammar = "grammar" in f[2:]
+                self.can_dry = "dry" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1541,8 +1544,9 @@ class StrataEngine:
                 pln = sampling.get("penalty_last_n")
                 keys += f" penalty_last_n={pln if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0 else 64}"
             seed = sampling.get("seed")
-            if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
+            if isinstance(seed, int) and not isinstance(seed, bool) and seed >= 0:
                 keys += f" seed={seed}"
+            keys += sampling.get(qwen4_kind.DRY_KEYS, "")
             lp = sampling.get("loop_passes")                    # the Loop (only a request that reaches here with an engine that says loop_passes: see _run): 1 = the stock single pass
             if isinstance(lp, int) and not isinstance(lp, bool) and lp >= 1:
                 keys += f" loop_passes={lp}"
@@ -1612,8 +1616,9 @@ class StrataEngine:
             else:
                 keys += " penalty_last_n=64"
         seed = sampling.get("seed")
-        if isinstance(seed, int) and seed > 0:
+        if isinstance(seed, int) and (seed > 0 or seed == 0 and sampling.get(qwen4_kind.EXPLICIT_SEED)):
             keys += f" seed={seed}"
+        keys += sampling.get(qwen4_kind.DRY_KEYS, "")
         if hy4 or inkling:
             # Hy4-Flash & Inkling-2-Mini: strip Flash-Next-only keys; pass image=<path> keys cleanly
             for p in sampling.get("strata_hy4_images") or []:
@@ -1691,7 +1696,24 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
+        wire = grammar_wire(sampling)
+        if wire is not None:
+            keys += " grammar=" + wire
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+
+    def validate_grammar(self, wire: str) -> None:
+        if not getattr(self, "can_grammar", False):
+            raise ValueError("grammar requires the q4_lite engine without batch slots")
+        try:
+            self.proc.stdin.write(f"GRAMMAR {wire}\n")
+            self.proc.stdin.flush()
+        except (OSError, AttributeError, ValueError):
+            raise self._engine_died() from None
+        reply = self._drain_control("GRAMMAR OK", born=self.gen)
+        if reply is None:
+            raise EngineDied("the engine did not answer grammar validation")
+        if reply.startswith("ERR"):
+            raise ValueError(reply[4:].strip())
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -2310,6 +2332,7 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
+        dry = bool((sampling or {}).get(qwen4_kind.DRY_KEYS))
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
@@ -2344,7 +2367,7 @@ class StrataEngine:
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings) else None)
+                                           prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not dry) else None)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -2371,8 +2394,20 @@ class StrataEngine:
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                 with self.slot_cv:
-                    alone = not any(self.slot_busy) and self.waiting == 0
-                if getattr(self, "inkling_engine", False) and self.batch > 1:
+                    slots_busy = any(self.slot_busy)
+                    alone = not slots_busy and self.waiting == 0
+                if dry and slots_busy:
+                    # DRY needs a complete history for every pick. Let active slots finish before using GEN.
+                    self.ctl.release()
+                    holding = False
+                    with self.slot_cv:
+                        if any(self.slot_busy):
+                            self.slot_cv.wait(timeout=0.25)
+                    yield None
+                    continue
+                if dry:
+                    solo = True
+                elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     pic_solo = getattr(self, "q4s", False) and bool((sampling or {}).get("strata_hy4_images"))   # Qwen4 pictures (strata-q4-lite): the engine reads them as the single request (GEN, image= keys) while nothing else runs
@@ -2410,11 +2445,11 @@ class StrataEngine:
                     self._ctl_erred = False
                     def others():
                         with self.slot_cv:
-                            return self.waiting > 0
+                            return not dry and self.waiting > 0
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
+                        if (not dry and reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
@@ -2924,6 +2959,8 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
+        if (sampling or {}).get(qwen4_kind.DRY_KEYS) and not self.can_dry:
+            raise ValueError("DRY sampling requires an updated Strata engine")
         if getattr(self, "batch", 0):
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
@@ -6451,6 +6488,17 @@ class Service:
             if ka is not None:
                 ka.release()
 
+    def validate_grammar_request(self, req: dict, cancel: threading.Event) -> None:
+        wire = grammar_wire(req)
+        if wire is None:
+            return
+        with self._turn(cancel):
+            self.ensure_loaded()
+            validate = getattr(self.engine, "validate_grammar", None)
+            if validate is None:
+                raise ValueError("grammar requires the q4_lite engine without batch slots")
+            validate(wire)
+
     def validate_loop_request(self, req: dict) -> None:
         """Check per-request ``loop_passes`` against the loaded engine's ``INFO loop_passes`` before sending a request."""
         if not isinstance(req, dict):
@@ -6473,6 +6521,7 @@ class Service:
              declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+        grammar_active = (sampling or {}).get("grammar") is not None
         req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
@@ -6498,6 +6547,12 @@ class Service:
                 sampling = {**(sampling or {}), "loop_passes": 1}
         if getattr(self.engine, "q4s_engine", False) is True and isinstance(sampling, dict) and int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0) < 2:
             sampling = {k: v for k, v in sampling.items() if k not in ("loop_passes", "loop_cd_omega", "loop_cd_thinking")}     # an engine without a loaded Loop (or older than 2eea8b18f1) answers ERR to these keys
+        if self.family == "qwen4" and sampling:
+            if type(sampling.get("seed")) is int and sampling["seed"] == 0:
+                sampling = {**sampling, qwen4_kind.EXPLICIT_SEED: True}
+            options = qwen4_kind.dry_options(sampling)
+            if options is not None:
+                sampling = {**sampling, qwen4_kind.DRY_KEYS: qwen4_kind.dry_sampling_keys(self.tok, options)}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         # #6734: Inkling-2-Mini writes hidden thinking whatever the request asks for (even with its effort at "none"), so its budget
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
@@ -6523,7 +6578,7 @@ class Service:
                     print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                           f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
-        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
+        parser = GrammarOutput() if grammar_active else self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
         inkling_special_ids = None
@@ -6538,14 +6593,14 @@ class Service:
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
-        stop_list = stop_strings(sampling)
+        stop_list = [] if grammar_active else stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
 
         # the names the parser takes as declared: the request's tools and those its history called (#4663)
         declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family is None
+        hold = ToolMarkupHold(bool(not grammar_active and self.tool_markup_retry and declared and self.family is None
                                    and issubclass(self.parser_cls, OutputParser)))
         parser_done, markup_retried = False, None
 
@@ -6768,7 +6823,7 @@ class Service:
                                 thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
                                 run_len = run_len + 1 if t == run_tok else 1
                                 run_tok = t
-                                if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
+                                if not grammar_active and self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
                                     repeated = True     # #606: a degenerate output, not an answer: end it here
                                     break
                                 piece = detok.push(t)
@@ -7517,6 +7572,68 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         raise lost
 
 
+def tokenize_content(tok, req: dict) -> list:
+    text = req.get("content")
+    if not isinstance(text, str):
+        raise ValueError("content must be a string")
+    add_special = req.get("add_special", False)
+    with_pieces = req.get("with_pieces", False)
+    parse_special = req.get("parse_special", True)
+    if any(type(flag) is not bool for flag in (add_special, with_pieces, parse_special)):
+        raise ValueError("add_special, with_pieces and parse_special must be booleans")
+    ids = tok.encode(text, parse_special=parse_special)
+    if add_special:
+        special_ids = getattr(tok, "special_ids", {})
+        for name, index in (("bos", 0), ("eos", len(ids) + 1)):
+            token = special_ids.get(name, special_ids.get(f"tokenizer.ggml.{name}_token_id"))
+            if getattr(tok, f"add_{name}_token", False) and type(token) is int:
+                ids.insert(index, token)
+    if not with_pieces:
+        return ids
+    result = []
+    for token in ids:
+        if hasattr(tok, "token_bytes"):
+            raw = tok.token_bytes(token)
+        elif isinstance(tok, ByteTokenizer) and token < 256:
+            raw = bytes([token])
+        else:
+            raw = tok.decode([token]).encode("utf-8")
+        try:
+            piece = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            piece = list(raw)
+        result.append({"id": token, "piece": piece})
+    return result
+
+
+def grammar_wire(req: dict) -> str | None:
+    value = req.get("grammar")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("grammar must be a GBNF string")
+    try:
+        data = value.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise ValueError("grammar must be valid UTF-8") from e
+    if len(data) > 65536:
+        raise ValueError("grammar must be at most 65536 bytes")
+    return data.hex()
+
+
+class GrammarOutput:
+    """GBNF applies to the raw text, including whitespace and literal markup."""
+    state, buf, clean, pending, unread = "content", "", True, False, 0
+    # the end-of-reply counters _run reads from every parser: a grammar reply has no tool calls or think tags
+    rescued, refused, stray_think, notes = 0, 0, 0, ()
+
+    def feed(self, piece):
+        return [Event("content", piece)] if piece else []
+
+    def finish(self, reason):
+        return []
+
+
 def completion_chunks(svc: Service, req: dict, ids, max_new: int, cancel: threading.Event,
                       is_llamacpp: bool = False, prompt_text: str = ""):
     """Stream chunks for OpenAI POST /v1/completions or llama.cpp POST /completion."""
@@ -7558,11 +7675,14 @@ def completion_chunks(svc: Service, req: dict, ids, max_new: int, cancel: thread
                 echoed = True
                 yield make_chunk(prompt_text)
             if is_llamacpp:
+                stopping_word = x.get("stop_sequence") or ""
+                stop_type = "word" if stopping_word else "limit" if finish == "length" else "eos"
                 last = {
                     "content": "", "stop": True,
-                    "stopped_eos": finish == "stop",
-                    "stopped_limit": finish == "length",
-                    "stopping_word": "",
+                    "stopped_eos": stop_type == "eos",
+                    "stopped_limit": stop_type == "limit",
+                    "stop_type": stop_type,
+                    "stopping_word": stopping_word,
                     "tokens_cached": x.get("reused") or 0,
                     "tokens_evaluated": pt,
                     "tokens_predicted": ct,
@@ -7659,6 +7779,27 @@ def structured_chunks(chunks, validator):
             # chunk must not carry a second copy
             end = {**end, "choices": [{k: v for k, v in end["choices"][0].items() if k != "logprobs"}]}
         yield end
+    finally:
+        chunks.close()
+
+
+def structured_completion_chunks(chunks, validator):
+    """Validate the whole raw completion before sending its JSON text."""
+    buffered = []
+    try:
+        heartbeat = time.monotonic()
+        for chunk in chunks:
+            progress = chunk is not None and "prompt_progress" in chunk
+            if chunk is None or progress or time.monotonic() - heartbeat >= 1:
+                heartbeat = time.monotonic()
+                yield chunk if progress else None
+            if chunk is not None and not progress:
+                buffered.append(chunk)
+        result = completion_collect(buffered, is_llamacpp=True)
+        finish = "length" if result.get("stopped_limit") else "stop"
+        content = validated_json(result["content"], validator, finish)
+        yield {"content": content, "stop": False}
+        yield {**result, "content": ""}
     finally:
         chunks.close()
 
@@ -8482,7 +8623,7 @@ def make_handler(svc: Service):
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
-            if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
+            if (path.startswith("/v1/") or path in ("/completion", "/tokenize", "/detokenize")) and self._foreign_page():
                 return
             if path == "/settings":
                 self._settings()
@@ -8617,6 +8758,13 @@ def make_handler(svc: Service):
                         self._text_completion(req, is_llamacpp=True)
                 elif path == "/v1/completions":
                     self._text_completion(req, is_llamacpp=False)
+                elif path == "/tokenize":
+                    self._json(200, {"tokens": tokenize_content(svc.tok, req)})
+                elif path == "/detokenize":
+                    ids = req.get("tokens")
+                    if not isinstance(ids, list) or any(type(token) is not int or token < 0 for token in ids):
+                        raise ValueError("tokens must be a list of non-negative integer token ids")
+                    self._json(200, {"content": svc.tok.decode(ids)})
                 elif path == "/v1/chat/completions":
                     self._openai(req)
                 elif path == "/v1/messages":
@@ -9049,10 +9197,19 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            if svc.family == "qwen4":
+                qwen4_kind.dry_options(req)
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            svc.validate_grammar_request(req, cancel)
+            if req.get("grammar") is not None:
+                if force or use_mcp:
+                    raise ValueError("grammar cannot be combined with forced tool calls or MCP")
+                kw = {**kw, "enable_thinking": False}
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            if req.get("grammar") is not None:
+                thinking = False
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
@@ -9126,6 +9283,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             prompt = req.get("prompt", "")
+            validator = None
             prompt_text = ""
             if isinstance(prompt, str):
                 prompt_text = prompt
@@ -9142,6 +9300,12 @@ def make_handler(svc: Service):
                 raise ValueError("prompt must be a string or list")
             if not ids:
                 raise ValueError("prompt cannot be empty")
+            if is_llamacpp and req.get("json_schema") is not None:
+                messages, validator = prepare_format(
+                    {"type": "json_schema", "json_schema": {"name": "completion", "schema": req["json_schema"]}},
+                    [{"role": "user", "content": prompt_text or svc.tok.decode(ids)}],
+                )
+                ids = svc.encode_prompt(messages, None, {"enable_thinking": False})
             svc.load()
             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
             limit_old = token_limit(req.get("max_tokens"), "max_tokens")
@@ -9154,6 +9318,8 @@ def make_handler(svc: Service):
                 req = {k: v for k, v in req.items() if k != "stop"}
                 req["stop_sequences"] = stops
             check_request_sampling(req)
+            if svc.family == "qwen4":
+                qwen4_kind.dry_options(req)
             svc.validate_loop_request(req)
             ctx = svc.engine.max_context
             if ctx <= 0:
@@ -9171,7 +9337,10 @@ def make_handler(svc: Service):
                 max_new = max(1, room)
             cancel = threading.Event()
             self._watch_client(cancel)
+            svc.validate_grammar_request(req, cancel)
             chunks = completion_chunks(svc, req, ids, max_new, cancel, is_llamacpp=is_llamacpp, prompt_text=prompt_text)
+            if validator is not None:
+                chunks = structured_completion_chunks(chunks, validator)
             chunks = self._capture(chunks, "llamacpp" if is_llamacpp else "completions")
             if not req.get("stream"):
                 return self._json(200, completion_collect(chunks, is_llamacpp=is_llamacpp))
@@ -9201,6 +9370,8 @@ def make_handler(svc: Service):
                 self._chat_failed(died_note(e))
             except QueueWaitExpired as e:
                 self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
+            except StructuredOutputError as e:
+                self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
             except ValueError as e:
                 self._chat_failed(str(e))
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
@@ -10321,6 +10492,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             pass
         try:
             tok = ST.Tokenizer(tokens, merges, types, tcfg.get("pre") or "qwen35", tcfg.get("special_ids") or None, normalizer=tcfg.get("normalizer"))
+            tok.add_bos_token = tcfg.get("add_bos_token") is True
+            tok.add_eos_token = tcfg.get("add_eos_token") is True
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
     if a.engine == "strata" and not cfg.get("arch") and arch_from_tokenizer(None, tcfg.get("pre")):

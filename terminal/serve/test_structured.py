@@ -89,6 +89,26 @@ class Structured(unittest.TestCase):
         self.assertIn("data: [DONE]", raw)
 
     @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
+    def test_completion_json_schema_validates_before_streaming(self):
+        self.svc.engine = MockEngine(self.tok, 'Here is the answer: {"x": 7}')
+        req = {"prompt": "The number is seven.", "n_predict": 100,
+               "json_schema": object_schema({"x": {"const": 7}})}
+        code, result = self.request("/completion", req)
+        self.assertEqual((code, result["content"], result["stop_type"]), (200, '{"x":7}', "eos"))
+        self.assertIn("OUTPUT FORMAT REQUIREMENT", self.tok.decode(self.svc.engine.last_prompt))
+        code, stream = self.request("/completion", {**req, "stream": True})
+        self.assertEqual(code, 200)
+        chunks = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: {")]
+        self.assertEqual("".join(chunk["content"] for chunk in chunks), '{"x":7}')
+        self.assertEqual(chunks[-1]["stop_type"], "eos")
+        self.svc.engine = MockEngine(self.tok, '{"x": 8}')
+        code, result = self.request("/completion", req)
+        self.assertEqual((code, result["error"]["code"]), (502, "structured_output_failed"))
+        _, stream = self.request("/completion", {**req, "stream": True})
+        self.assertIn('"structured_output_failed"', stream)
+        self.assertNotIn('"content"', stream)
+
+    @unittest.skipUnless(HAVE_JSONSCHEMA, "jsonschema is not installed")
     def test_invalid_generation_is_an_error_and_never_streams_content(self):
         for script in ("## Film Plan - Photobooth", '{"title":"Only a title"}',
                        json.dumps({**STORY, "extra": True}),

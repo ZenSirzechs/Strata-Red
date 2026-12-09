@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 ARCH = "qwen4exp_q4_lite"
@@ -23,6 +25,70 @@ REFERENCE = "component:strata-q4-lite"
 CONFIG_KEYS = ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_loop")
 SPLIT_MARK = "_qwen4_split"           # set on the copy the generic path gets, so it is not unpacked twice
 _PROBES: dict = {}
+DRY_KEYS = object()
+EXPLICIT_SEED = object()
+
+
+def dry_options(req: dict) -> tuple | None:
+    multiplier = req.get("dry_multiplier", 0)
+    base = req.get("dry_base", 1.75)
+    allowed = req.get("dry_allowed_length", 2)
+    last_n = req.get("dry_penalty_last_n", -1)
+    breakers = req.get("dry_sequence_breakers", ["\n", ":", '"', "*"])
+    for name, value in (("dry_multiplier", multiplier), ("dry_base", base)):
+        if type(value) not in (int, float) or not 0 <= value <= 3.402823466e38:
+            raise ValueError(f"{name} must be a finite non-negative number")
+    for name, value, minimum in (("dry_allowed_length", allowed, 0), ("dry_penalty_last_n", last_n, -1)):
+        if type(value) is not int or not minimum <= value <= 2147483647:
+            raise ValueError(f"{name} must be an integer from {minimum} to 2147483647")
+    if not isinstance(breakers, list) or any(not isinstance(b, str) for b in breakers):
+        raise ValueError("dry_sequence_breakers must be a list of strings")
+    if not multiplier or base < 1 or last_n == 0:
+        return None
+    # As in llama.cpp, use up to 64 distinct nonempty breakers and 40 bytes per breaker.
+    breakers = tuple(dict.fromkeys(b.encode("utf-8")[:40] for b in breakers if b))[:64]
+    return float(multiplier), float(base), allowed, last_n, breakers
+
+
+@lru_cache(maxsize=16)
+def dry_breaker_ids(tok, breakers: tuple[bytes, ...]) -> str:
+    if not breakers:
+        return ""
+    sequences = set()
+    pieces = [tok.token_bytes(i) for i in range(len(tok.tokens))]
+    byte_ids = {piece[0]: i for i, piece in enumerate(pieces) if len(piece) == 1}
+
+    def encode_tail(tail):
+        # Overlap can end in the middle of a UTF-8 character.
+        ids = []
+        for i, part in enumerate(re.split(r"([\udc80-\udcff]+)", tail.decode("utf-8", errors="surrogateescape"))):
+            if i % 2:
+                ids.extend(byte_ids[ord(ch) - 0xDC00] for ch in part)
+            else:
+                ids.extend(tok.encode(part))
+        return tuple(ids[:20])
+
+    for breaker in breakers:
+        tails = {length: encode_tail(breaker[length:]) for length in range(1, len(breaker))}
+        first = breaker[:1]
+        for token, piece in enumerate(pieces):
+            if breaker in piece:
+                sequences.add((token,))
+            else:
+                start = piece.find(first, max(0, len(piece) - len(breaker) + 1))
+                while start != -1:
+                    suffix = piece[start:]
+                    if breaker.startswith(suffix):
+                        sequences.add((token, *tails[len(suffix)]))
+                    start = piece.find(first, start + 1)
+    return ";".join(",".join(map(str, seq)) for seq in sorted(sequences))
+
+
+def dry_sampling_keys(tok, options: tuple) -> str:
+    multiplier, base, allowed, last_n, breakers = options
+    return (f" dry_multiplier={multiplier} dry_base={base} dry_allowed_length={allowed}"
+            f" dry_penalty_last_n={last_n} dry_breaker_ids={dry_breaker_ids(tok, breakers)}")
+
 
 NO_IMAGES_NOTE = ("Qwen4-35B-A3B: this engine does not read images yet (no images=1 in its --info --kv line), so it starts without the picture reader; "
                   "update Strata to get pictures")

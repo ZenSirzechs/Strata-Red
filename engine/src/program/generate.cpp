@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "dry_sampler.hpp"
 #include "strata/core/tap_plan.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -112,6 +113,7 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/grammar.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
 #if defined(STRATA_HAVE_DFLASH2)
@@ -17821,7 +17823,13 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+#ifdef STRATA_Q4_OPT
+        const bool grammar_serve = n_stages == 1 && o.batch == 0;
+#else
+        const bool grammar_serve = false;
+#endif
+        strata::core::GrammarVocabulary grammar_vocab;
+        std::printf("READY %lld stop hold holdb dry%s\n", (long long) o.max_context, grammar_serve ? " grammar" : "");
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -20317,6 +20325,18 @@ int main(int argc, char** argv) {
             } else if (!next_line(line)) {
                 break;
             }
+            if (line.rfind("GRAMMAR ", 0) == 0) {
+                strata::core::Grammar grammar;
+                std::string ge;
+                if (!grammar_serve) ge = "requires single-device q4_lite serving without batch slots";
+                else if (grammar_vocab.load(o.pack, n_vocab, ge) &&
+                         grammar.parse_hex(std::string_view(line).substr(8), grammar_vocab, ge)) {
+                    std::printf("GRAMMAR OK\n");
+                    continue;
+                }
+                std::printf("ERR grammar: %s\n", ge.c_str());
+                continue;
+            }
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {
@@ -20730,6 +20750,9 @@ int main(int argc, char** argv) {
             float req_temperature = 0.0f, req_top_p = 1.0f;
             int req_top_k = 20;   // the sampler's own default; the sampled path REQUIRES top_k in 1..64
             unsigned long long req_seed = 0;
+            bool req_seed_set = false;
+            strata::program::DrySampler dry;
+            std::string dry_breakers;
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
             int req_penalty_last_n = 0;
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
@@ -20752,6 +20775,7 @@ int main(int argc, char** argv) {
             int req_logprobs = -1;
             // allowed=a,b,c: with logprobs, print only these token ids (renormalized server-side).
             std::vector<int32_t> req_allowed;
+            std::optional<std::string> req_grammar_hex;
             // ckpt=0: a one-shot call whose turn no later request extends.  No checkpoint at its last turn boundary
             // (so no split there) nor every --prompt-cache-every tokens, and its session is neither continued nor
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
@@ -20821,6 +20845,7 @@ int main(int argc, char** argv) {
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "grammar") req_grammar_hex = tok.substr(eq + 1);
                     else if (key == "allowed") {
                         const std::string csv = tok.substr(eq + 1);
                         size_t p = 0;
@@ -20837,7 +20862,15 @@ int main(int argc, char** argv) {
                     else if (key == "penalty_repeat") req_penalty_repeat = fv;
                     else if (key == "penalty_freq") req_penalty_freq = fv;
                     else if (key == "penalty_present") req_penalty_present = fv;
-                    else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
+                    else if (key == "seed") {
+                        req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
+                        req_seed_set = true;
+                    }
+                    else if (key == "dry_multiplier") dry.multiplier = fv;
+                    else if (key == "dry_base") dry.base = fv;
+                    else if (key == "dry_allowed_length") dry.allowed = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "dry_penalty_last_n") dry.last_n = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "dry_breaker_ids") dry_breakers = tok.substr(eq + 1);
                     else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
@@ -20858,6 +20891,26 @@ int main(int argc, char** argv) {
                     }
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
+            }
+            const bool dry_on = dry.enabled() && !req_prefill_only;
+            if (dry_on && (admit_slot >= 0 || !std::isfinite(dry.multiplier) || !std::isfinite(dry.base) ||
+                           dry.allowed < 0 || dry.last_n < -1 || !dry.parse_breakers(dry_breakers, (int) n_vocab))) {
+                std::printf("ERR invalid DRY parameters or DRY on a batch slot\n");
+                continue;
+            }
+            strata::core::Grammar req_grammar;
+            const bool grammar_on = req_grammar_hex.has_value();
+            if (grammar_on) {
+                std::string ge;
+                if (!grammar_serve) ge = "requires single-device q4_lite serving without batch slots";
+                if (!grammar_serve || !grammar_vocab.load(o.pack, n_vocab, ge) ||
+                    !req_grammar.parse_hex(*req_grammar_hex, grammar_vocab, ge)) {
+                    std::printf("ERR grammar: %s\n", ge.c_str());
+                    continue;
+                }
+                // A grammar turn does not advance the drafter's state through generated tokens.
+                if (draft_on) req_ckpt = 0;
+                req_hold_n = -1;
             }
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
 #ifdef STRATA_WITH_LOOP
@@ -20896,7 +20949,7 @@ int main(int argc, char** argv) {
                 s.temperature = req_temperature;
                 s.top_p = req_top_p;
                 s.top_k = req_top_k;
-                s.seed = req_seed ? req_seed
+                s.seed = req_seed_set ? req_seed
                                   : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
                 s.min_p = std::clamp(req_min_p, 0.0f, 1.0f);
                 s.penalty_last_n = std::max(req_penalty_last_n, 0);
@@ -23528,7 +23581,7 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
-            const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
+            const bool gated_proposal = !grammar_on && !dry_on && use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
                                       req_spec_min_p);
@@ -23636,7 +23689,7 @@ int main(int argc, char** argv) {
             // and the serial loop with nothing else reading its windows
             int64_t merge_at = -1;
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
-                if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
+                if (grammar_on || !admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
                 if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
                 if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
@@ -23766,13 +23819,13 @@ int main(int argc, char** argv) {
             std::array<int32_t, 16> tr_s{};
             int tr_k = 0, tr_match = 0;
             std::vector<int32_t> sbuf((size_t) S, 0);
-            const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
+            const bool sfx_on = !grammar_on && (o.suffix_draft > 0 || o.lookup_chain > 0);
             if (sfx_on) {
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
                 sfx.set_prompt_len(ids.size());
             }
-            if (o.lookup_chain > 0) {
+            if (!grammar_on && o.lookup_chain > 0) {
                 extra_sources_reset();
                 for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
             }
@@ -23875,7 +23928,9 @@ int main(int argc, char** argv) {
             // last token, which joins the window as the fed-back head `x`.
             size_t pen_gen0 = strata::kernels::penalty_window_from(consumed.size(), pen_prompt);
             if (req_pen_from >= 0 && !pen_prompt) pen_gen0 = std::min<size_t>(pen_gen0, (size_t) req_pen_from);   // a continued request: its reply began earlier
-            const char* finish = "length";
+            const char* finish = grammar_on && req_grammar.complete() ? "stop" : "length";
+            std::vector<float> grammar_logits;
+            std::string grammar_error;
             // GEN hold=N:ID: on until ID is emitted; meanwhile the request's cap is min(max_new, N)
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
@@ -23913,7 +23968,7 @@ int main(int argc, char** argv) {
             // and a window row computes what it would in any other window, so every emitted token is the serial loop's
             // (with STRATA_IQ_MT_MIN=1 bit for bit; sampled requests with the same Philox draw per position).
             bool pl_ran = false;
-            const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
+            const bool pl_want = !grammar_on && !dry_on && pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
                                   : mtp.coupled() ? "coupled draft sampling" : nullptr;
@@ -24824,7 +24879,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #endif
-            while (!pl_ran && !cancelled && produced_n < cap_now()) {
+            std::vector<int32_t> dry_history;
+            std::vector<float> dry_bias;
+            if (dry_on) dry_history.assign(ids.begin(), ids.end());
+            while (!pl_ran && !cancelled && produced_n < cap_now() && !(grammar_on && req_grammar.complete())) {
                 int T = 1;
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
@@ -24865,7 +24923,12 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
-                if (gated_proposal) {
+                if (grammar_on) {
+                    T = 1;
+                } else if (dry_on) {
+                    // Each generated token needs its own DRY history. The first window can also hold prompt rows.
+                    T = merged ? merge_T : 1;
+                } else if (gated_proposal) {
                     sfx_cached = false;
                     const int room = (int) std::min<int64_t>(S, o.max_context - p);
                     source_policy.apply_costs(p);   // held round times whose draws are all committed now
@@ -24952,7 +25015,7 @@ int main(int argc, char** argv) {
                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
-                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
+                if (!grammar_on && !dry_on && o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
@@ -24974,13 +25037,13 @@ int main(int argc, char** argv) {
                 // chain is run at another size (the rows past the real drafts are whatever the drafts array holds: valid ids that the verifier rejects);
                 // a deterministic window only, and only the learning stretch (DraftPolicy::explore_window)
                 bool win_forced = false;
-                if (dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
+                if (!grammar_on && !dry_on && dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
                 int T_mtp = T;
                 T += chain_n;
-                const bool timed_round = !first_window;
+                const bool timed_round = !grammar_on && !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
                 window[0] = x;
@@ -24989,6 +25052,16 @@ int main(int argc, char** argv) {
                                          : from_sfx ? sbuf[(size_t) i - 1]
                                                     : drafts[(size_t) i - 1];
                 for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                if (dry_on) {
+                    if (!first_window) dry_history.push_back(x);
+                    if (req_bias.empty()) dry_bias.assign((size_t) n_vocab, 0.0f);
+                    else dry_bias = req_bias;
+                    const bool penalized = dry.apply(dry_history, dry_bias);
+                    if (!ver.set_logit_bias(penalized ? dry_bias : req_bias, err)) {
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
+                }
                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 drive.d.layers = 0;
                 drive.d.experts = 0;
@@ -25223,7 +25296,30 @@ int main(int argc, char** argv) {
                     finish = "cancel";
                     break;
                 }
-                if (fol != nullptr) {   // STRATA_FOLLOW: the forced continuation stands in for the argmax (row i answers continuation index produced_n + i)
+                if (grammar_on && ver.nonfinite_row() < 0) {
+                    try {
+                        int32_t token = outv[0];
+                        if (!req_grammar.allows(token, grammar_vocab, o.eos_ids)) {
+                            grammar_logits.resize((size_t) ver.vocab());
+                            if (!ver.copy_logits(0, grammar_logits.data()))
+                                throw std::runtime_error("could not read head logits");
+                            const auto history = std::span<const int32_t>(hist_stage).first((size_t) hist_n);
+                            token = req_grammar.sample(grammar_logits, grammar_vocab, o.eos_ids, req_sp,
+                                                      dry_on ? dry_bias : req_bias, history, p);
+                            if (token < 0) throw std::runtime_error("no valid continuation in the vocabulary");
+                        }
+                        if (std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) token) == o.eos_ids.end())
+                            req_grammar.accept(token, grammar_vocab);
+                        outv[0] = token;
+                    } catch (const std::exception& e) {
+                        grammar_error = e.what();
+                        finish = "cancel";
+                        cancelled = true;
+                        pp_exact = false;   // this decode window may have already written state
+                        break;
+                    }
+                }
+                if (!grammar_on && fol != nullptr) {   // STRATA_FOLLOW: the forced continuation stands in for the argmax (row i answers continuation index produced_n + i)
                     bool valid = true;   // (a merged window's prompt rows are the prompt's: every row's inputs are the text)
                     for (int i = 0; i < T; ++i) {
                         const int64_t fi = produced_n + i - (merged ? T - 1 : 0);
@@ -25236,7 +25332,7 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
-                if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
+                if (!grammar_on && fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
                         const int64_t fi = produced_n + i - (merged ? T - 1 : 0);
@@ -25326,16 +25422,17 @@ int main(int argc, char** argv) {
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) sfx.append(outv[(size_t) i]);
-                    if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                    if (!grammar_on && o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
+                if (grammar_on && req_grammar.complete()) eos = true;
                 std::fflush(stdout);
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
-                if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < cap_now())
+                if (!grammar_on && use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < cap_now())
                     mtp.set_draft_history(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), outv[(size_t) a]);
                 generation = {};   // a skipped or failed production must not expose an older q view
 #if defined(STRATA_HAVE_DFLASH2)
@@ -25349,8 +25446,8 @@ int main(int argc, char** argv) {
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
-                const bool drafted = !draft_on || eos || produced_n >= cap_now() ||
-                                     (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                const bool drafted = grammar_on || !draft_on || eos || produced_n >= cap_now() ||
+                                     (req_df2 ? ((!dry_on && !merged && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
                                                                                nullptr, gated_proposal ? &generation : nullptr));
                 {
                     const Clock::time_point tw3 = Clock::now();
@@ -25794,6 +25891,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata follow: %lld rows on the forced text, %lld of their picks were the forced token (%.2f%%)\n",
                              (long long) fol_rows, (long long) fol_same, 100.0 * (double) fol_same / (double) fol_rows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+            if (grammar_on && std::strcmp(finish, "length") == 0 && !req_grammar.accepting())
+                grammar_error = "token limit reached before the grammar accepted the output";
+            if (!grammar_error.empty()) std::printf("ERR grammar: %s\n", grammar_error.c_str());
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
                         (long long) produced_n,
