@@ -78,6 +78,14 @@ int main() {
         return 77;
     }
 
+    // An undefined rule is named in the error.
+    {
+        Grammar g;
+        std::string perr;
+        CHECK(!g.parse_hex(hex_of("root ::= missing-rule"), vocab, perr));
+        CHECK(perr.find("missing-rule") != std::string::npos);
+    }
+
     // Grammars that must parse.
     CHECK(parses(vocab, R"(root ::= "a")"));
     CHECK(parses(vocab, R"(root ::= "\n\r\t\\\"\[\]\x41\u00e9\U0001F600")"));

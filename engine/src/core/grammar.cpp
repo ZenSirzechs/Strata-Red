@@ -296,12 +296,9 @@ public:
         src_ = std::move(source);
         size_t p = skip_space(0, true);
         while (at(p) != '\0') p = parse_rule(p);
-        for (const std::vector<Op>& body : bodies_)
-            if (body.empty()) throw std::runtime_error("Undefined rule");
-        for (const std::vector<Op>& body : bodies_)
-            for (const Op& op : body)
-                if (op.kind == kRule && bodies_[op.arg].empty())
-                    throw std::runtime_error("Undefined rule identifier");
+        // A rule that is used but never defined has an empty body; name it in the error.
+        for (const auto& [name, id] : names_)
+            if (bodies_[id].empty()) throw std::runtime_error("Undefined rule identifier '" + name + "'");
         const auto root = names_.find("root");
         if (root == names_.end()) throw std::runtime_error("grammar has no root rule");
         if (bodies_.size() > kMaxRules) throw std::runtime_error("too many grammar rules");
