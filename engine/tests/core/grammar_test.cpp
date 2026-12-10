@@ -5,8 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
-#include <sstream>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <string_view>
@@ -28,6 +27,18 @@ const char* qwen4_pack() {
 }
 constexpr int64_t kVocab = 248320;
 const std::array<int64_t, 2> kEos{248046, 248044};
+
+// A JSON object: every value kind, string escapes, numbers with fraction and exponent, nesting through value.
+constexpr const char* kJsonObject = R"g(
+root   ::= object
+value  ::= object | array | string | number | "true" | "false" | "null"
+object ::= "{" ws ( member ( "," ws member )* )? "}"
+member ::= string ws ":" ws value ws
+array  ::= "[" ws ( value ws ( "," ws value ws )* )? "]"
+string ::= "\"" ( [^"\\\x00-\x1F] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F]{4} ) )* "\""
+number ::= "-"? ( "0" | [1-9] [0-9]* ) ( "." [0-9]+ )? ( [eE] [-+]? [0-9]+ )?
+ws     ::= [ \t\n]*
+)g";
 
 // parse_hex takes the grammar as hex-encoded UTF-8 bytes.
 std::string hex_of(std::string_view bytes) {
@@ -101,17 +112,7 @@ int main() {
     CHECK(parses(vocab, "root ::= (\"a\"\n  | \"b\")\n"));  // alternatives inside a group over two lines
     CHECK(parses(vocab, "# a comment\nroot ::= \"a\" # trailing comment\n"));
 
-    std::string json_gbnf;
-    {
-        std::ifstream in("third_party/llama.cpp/grammars/json.gbnf", std::ios::binary);
-        if (in) {
-            std::ostringstream all;
-            all << in.rdbuf();
-            json_gbnf = all.str();
-        }
-    }
-    CHECK(!json_gbnf.empty());
-    CHECK(parses(vocab, json_gbnf));
+    CHECK(parses(vocab, kJsonObject));  // a JSON object grammar: nested rules, classes, counts, recursion
 
     // Grammars that must fail.
     CHECK(!parses(vocab, R"(foo ::= "a")"));                   // no root
@@ -123,6 +124,28 @@ int main() {
     CHECK(!parses(vocab, R"(root ::= "abc)"));                 // unclosed string
     CHECK(!parses(vocab, R"(root ::= ("a")"));                 // unclosed group
     CHECK(!parses(vocab, std::string("root ::= \"") + '\xFF' + "\""));  // invalid UTF-8 source
+
+    // {"a":1} through the JSON object grammar: only "{" may start, "}" may close at once, and the grammar is
+    // complete only after the final "}".
+    {
+        Grammar g;
+        CHECK(g.parse_hex(hex_of(kJsonObject), vocab, error));
+        const std::span<const int64_t> eos(kEos);
+        const int32_t open = tok(vocab, "{"), close = tok(vocab, "}"), quote = tok(vocab, "\""), a = tok(vocab, "a"),
+                      colon = tok(vocab, ":"), one = tok(vocab, "1");
+        CHECK(g.allows(open, vocab, eos) && !g.allows(close, vocab, eos) && !g.allows(a, vocab, eos));
+        g.accept(open, vocab);
+        CHECK(g.allows(close, vocab, eos) && g.allows(quote, vocab, eos) && !g.allows(one, vocab, eos));
+        for (const int32_t id : {quote, a, quote, colon}) {
+            CHECK(g.allows(id, vocab, eos));
+            g.accept(id, vocab);
+        }
+        CHECK(!g.allows(close, vocab, eos) && g.allows(one, vocab, eos));
+        g.accept(one, vocab);
+        CHECK(!g.accepting() && g.allows(close, vocab, eos) && !g.allows(kEos[0], vocab, eos));
+        g.accept(close, vocab);
+        CHECK(g.accepting() && g.complete() && g.allows(kEos[0], vocab, eos) && !g.allows(open, vocab, eos));
+    }
 
     // "yes" | "no": EOS is refused before the grammar can end, and the grammar is complete after "yes".
     {

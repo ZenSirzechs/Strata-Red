@@ -574,6 +574,14 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(loan_rules_test PRIVATE include)
   add_test(NAME loan_rules_test COMMAND loan_rules_test)
 
+  # the GBNF grammar (src/core/grammar.cpp) against fixed expectations: CPU only, needs a Qwen4 pack's tokenizer
+  # (STRATA_TEST_QWEN4_PACK) and is a stated skip without one
+  add_executable(grammar_test tests/core/grammar_test.cpp src/core/grammar.cpp)
+  target_include_directories(grammar_test PRIVATE include src)
+  target_link_libraries(grammar_test PRIVATE strata_spec)
+  add_test(NAME grammar_test COMMAND grammar_test)
+  set_tests_properties(grammar_test PROPERTIES SKIP_RETURN_CODE 77)
+
   # how a long prompt segment is cut into chunks: equal chunks, ceil(tokens / chunk) of them, on one GPU in a build without MMQ (header-only rule, no GPU)
   add_executable(equal_cut_rule_test tests/prefill/equal_cut_rule_test.cpp)
   target_include_directories(equal_cut_rule_test PRIVATE include)

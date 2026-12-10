@@ -563,14 +563,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(strata src/program/generate.cpp src/core/grammar.cpp)
-  if(STRATA_BUILD_TESTS)
-    # the GBNF grammar against fixed expectations; CPU only, needs a Qwen4 pack's tokenizer (STRATA_TEST_QWEN4_PACK), skipped without one
-    add_executable(grammar_test tests/core/grammar_test.cpp src/core/grammar.cpp)
-    target_include_directories(grammar_test PRIVATE ${_strata_gpu_include_directories})
-    target_link_libraries(grammar_test PRIVATE strata_spec)
-    add_test(NAME grammar_test COMMAND grammar_test)
-    set_tests_properties(grammar_test PROPERTIES SKIP_RETURN_CODE 77)
-  endif()
   strata_utf8_manifest(strata)
   if(MSVC)
     # Match Linux's 8 MiB default thread stack so wide-window builds never approach the 1 MiB MSVC default.
