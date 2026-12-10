@@ -42344,6 +42344,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LOOP_ANSWER_T1",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/loop_adapter.hpp",
+     "line": 272,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:875"
+   ],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Use one loop pass for the rest of a reply after it commits </think> on a single stage.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_LOOP_PREFILL_FAST",
    "backends": [
     "cuda-hip"

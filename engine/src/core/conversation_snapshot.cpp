@@ -1,6 +1,9 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
+#ifdef STRATA_WITH_LOOP
+#include "strata/kernels/loop_adapter.hpp"
+#endif
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -707,6 +710,78 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     }
     return refresh_residency(to, g, upto, error);
 }
+
+#ifdef STRATA_WITH_LOOP
+bool conversation_loop_carry(SessionState& ss, const ModelGeometry& g, int64_t upto, std::string& error,
+                             int64_t fast_from) {
+    using namespace strata::kernels;
+    const int64_t first = loop_pass_carry_from(ss.loop_stale_from, upto, fast_from);
+    if (first < 0) {
+        ss.loop_stale_from = -1;
+        return true;
+    }
+    const auto& la = loop_adapter();
+    const char* prefix = fast_from >= 0 ? "prefill: STRATA_LOOP_PREFILL_FAST: " : "loop pass-state carry: ";
+    if (!la.loaded() || ss.layer_lo > la.core_start || ss.layer_hi < la.core_end || upto > ss.max_cells) {
+        error = std::string(prefix) + "invalid range or session carve";
+        return false;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        error = std::string(prefix) + "the device failed before the pass-state carry";
+        return false;
+    }
+    ConversationStateSizes zs;
+    if (!conversation_session_sizes(g, ss, zs, error)) return false;
+    const int64_t interval = std::max<int64_t>(g.qsa_interval, 1);
+    const size_t blk = (size_t) qsa_real_shapes().idx_block;
+    const size_t gdn_bytes = ss.gdn_alloc > 0 ? zs.gdn / (size_t) ss.gdn_alloc : 0;
+    const auto full_plan = build_loop_schedule(g.n_layers, g.qsa_interval, ss.layer_lo, ss.layer_hi, false);
+    int64_t carried_q = 0, carried_g = 0;
+    for (const LoopStep& xs : full_plan) {
+        if (xs.pass == 0) continue;
+        if (xs.qsa_slot >= 0) {
+            const QsaState& from = ss.qsa_states[xs.layer / interval];
+            const QsaState& to = ss.qsa_states[xs.qsa_slot];
+            if (!conversation_kv_copy(from, to, g, upto, true, error, false, first)) {
+                error = prefix + error;
+                return false;
+            }
+            // The last partial block uses the same spare row as a checkpoint restore.
+            if (cudaMemcpy(to.idx_tail, from.idx_tail, zs.tail, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                cudaMemcpy(to.idx_dead, from.idx_dead, zs.dead, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                cudaMemcpy(to.idx_block_pos, from.idx_block_pos, zs.block_pos, cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                cudaMemcpy(to.idx_pooled + ((size_t) upto / blk) * (size_t) g.idx_key_dim, from.idx_dead, zs.dead,
+                           cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                error = std::string(prefix) + "the indexer state copy failed: " + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            ++carried_q;
+        } else if (xs.gdn_slot >= 0) {
+            const int64_t base_g = xs.layer - xs.layer / interval;
+            auto* state = reinterpret_cast<uint8_t*>(ss.gdn_state);
+            if (cudaMemcpy(state + (size_t) (xs.gdn_slot - ss.gdn_ord0) * gdn_bytes,
+                           state + (size_t) (base_g - ss.gdn_ord0) * gdn_bytes,
+                           gdn_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                error = std::string(prefix) + "the GDN state copy failed: " + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            ++carried_g;
+        }
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        error = std::string(prefix) + "the device failed in the pass-state carry";
+        return false;
+    }
+    if (ss.loop_stale_from >= 0 && ss.loop_stale_from < upto)
+        std::fprintf(stderr, "strata: loop carry [%lld, %lld) into the later passes\n",
+                     (long long) first, (long long) upto);
+    ss.loop_stale_from = -1;
+    if (fast_from >= 0)
+        std::fprintf(stderr, "strata prefill: STRATA_LOOP_PREFILL_FAST: carried pass 0's state into %lld attention and %lld GDN pass states at token %lld\n",
+                     (long long) carried_q, (long long) carried_g, (long long) upto);
+    return true;
+}
+#endif
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {

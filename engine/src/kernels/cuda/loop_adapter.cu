@@ -1384,17 +1384,14 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         err = "loop_adapter: --loop-cd-omega must be finite";
         return false;
     }
-    if (cd_thinking && (think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id)) {
-        err = "loop_adapter: --loop-cd-think-ids requires two distinct non-negative token IDs";
-        return false;
-    }
+    const bool have_think_ids = think_start_id >= 0 && think_end_id >= 0 && think_start_id != think_end_id;
 
     LoopAdapter cfg;
     cfg.num_passes = num_passes;
-    cfg.cd_omega = cd_omega;
-    cfg.cd_thinking = cd_thinking;
-    cfg.think_start_id = think_start_id;
-    cfg.think_end_id = think_end_id;
+    cfg.cd_omega = cd_thinking && !have_think_ids ? 0.0f : cd_omega;
+    cfg.cd_thinking = cd_thinking && have_think_ids;
+    cfg.think_start_id = have_think_ids ? think_start_id : -1;
+    cfg.think_end_id = have_think_ids ? think_end_id : -1;
     cfg.n_layers = n_layers;
     cfg.n_embd = n_embd;
     cfg.hc = hc;
@@ -1499,10 +1496,9 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         cfg.t_max = 3;
         // LoopCD-Hidden is not part of this format; the per-token flag is "seen </think>" (sticky), see loop_adapter.hpp.
         // (cd_omega stays non-zero so the callers' "LoopCD on" test uploads the per-token flag vector; the cd-hidden kernels are no-ops here)
-        cfg.cd_omega = 1.0f;
-        cfg.cd_thinking = true;
-        cfg.think_start_id = kLoopStickyClose;
-        cfg.think_end_id = 248069;
+        cfg.cd_omega = have_think_ids ? 1.0f : 0.0f;
+        cfg.cd_thinking = have_think_ids;
+        if (have_think_ids) cfg.think_start_id = kLoopStickyClose;
     }
 
     if (cfg.core_start < 0 || cfg.core_end <= cfg.core_start || cfg.core_end > n_layers) {
@@ -1974,7 +1970,7 @@ void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass,
     if (!lp || n_tok <= 0) return;
     const bool coda = layer >= g_pub.core_end;
     float cd = 1.0f;
-    if (coda && flag != nullptr) {
+    if (coda && g_pub.think_end_id >= 0 && flag != nullptr) {
         const size_t j = (size_t) (layer - g_pub.core_end);
         if (j < g_pub.coda_cd.size()) cd = g_pub.coda_cd[j];
     }

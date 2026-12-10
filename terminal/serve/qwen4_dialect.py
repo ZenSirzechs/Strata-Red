@@ -18,7 +18,6 @@ from __future__ import annotations
 SIGNATURE = "Reasoning effort is set to"            # the system header every Qwen4 prompt starts with (template source)
 EFFORTS = ("xhigh", "high", "low", "off")
 EOS_IDS = (248046, 248044)                          # <|im_end|>, <|endoftext|>
-THINK_ID, THINK_END_ID = 248068, 248069
 TOOL_CALL_ID, TOOL_CALL_END_ID = 248058, 248059
 SAMPLING_THINKING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.0}
 SAMPLING_NON_THINKING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5, "repetition_penalty": 1.0}
@@ -26,6 +25,25 @@ SAMPLING_NON_THINKING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p":
 #: a client's word -> the template's `reasoning_effort` (None: thinking off)
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+
+
+def think_token_ids(tokenizer) -> tuple[int, int] | None:
+    """Return the loaded tokenizer's single-token thinking tags when both exist."""
+    vocab = getattr(tokenizer, "ids", None)
+    if vocab is not None:
+        start, end = vocab.get("<think>"), vocab.get("</think>")
+    else:
+        try:
+            starts = tokenizer.encode("<think>", parse_special=True)
+            ends = tokenizer.encode("</think>", parse_special=True)
+        except Exception:
+            return None
+        if len(starts) != 1 or len(ends) != 1:
+            return None
+        start, end = starts[0], ends[0]
+    if type(start) is int and type(end) is int and start >= 0 and end >= 0 and start != end:
+        return start, end
+    return None
 
 
 def is_qwen4_template(source: str) -> bool:

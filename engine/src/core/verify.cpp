@@ -12,6 +12,9 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#ifdef STRATA_WITH_LOOP
+#include "strata/core/conversation_snapshot.hpp"
+#endif
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
@@ -1787,6 +1790,13 @@ bool Verifier::set_loop_request(int passes, float cd_omega, bool cd_thinking, bo
     loop_cd_thinking_ = cd_thinking;
     loop_cd_in_thinking_ = in_thinking;
     return next_ == nullptr || next_->set_loop_request(passes, cd_omega, cd_thinking, in_thinking, err);
+}
+
+bool Verifier::start_loop_answer(int64_t pos0, std::string& err) {
+    if (!set_loop_request(1, 0.0f, false, false, err)) return false;
+    ss_->loop_stale_from = pos0;
+    std::fprintf(stderr, "strata: loop answer at 1 pass from token %lld\n", (long long) pos0);
+    return true;
 }
 
 void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
@@ -5426,6 +5436,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+#ifdef STRATA_WITH_LOOP
+    if (!bypass_loaded_ && ss.loop_stale_from >= 0 && !conversation_loop_carry(ss, g, pos0, err)) return false;
+#endif
     // the overlapped split launched this stage's window already: keep the graph variant (#871) chosen for it then,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;

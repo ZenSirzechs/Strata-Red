@@ -34,6 +34,12 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& state,
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error, bool queued = false,
                           int64_t first = 0);
+#ifdef STRATA_WITH_LOOP
+// Bring later passes up to date for a single stage on the owning device. fast_from is the start of an optional
+// pass-0-only prefill range. Copy the union of that range and the stale answer range, then clear the mark.
+bool conversation_loop_carry(SessionState& session, const ModelGeometry& g, int64_t upto, std::string& error,
+                             int64_t fast_from = -1);
+#endif
 // The first `upto` tokens of an image captured at `captured` tokens: the leading bytes of each buffer (cells come
 // first in the identity layout, as conversation_kv_save takes them), the image untouched.  Cells and indexer rows
 // past `upto` in the restored pages hold the image's later tokens until a request writes them, as after a whole

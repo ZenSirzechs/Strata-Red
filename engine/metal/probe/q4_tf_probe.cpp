@@ -13,6 +13,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/spec/think_tokens.hpp"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -40,7 +41,7 @@ bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* con
 }  // namespace strata::metal_engine
 
 namespace strata::metal_engine {
-void loop_adapter_set(const char* path, int passes);   // loop.inc
+void loop_adapter_set(const char* path, int passes, int32_t think_end_id);   // loop.inc
 void loop_coda_set(const char* sel);                  // loop.inc
 }  // namespace strata::metal_engine
 
@@ -51,6 +52,7 @@ struct Job { std::string id; int64_t off = 0; int rows = 0; std::string path; };
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: q4_tf_probe <model-metal.gguf> --ple F --cells N --out DIR --job ID:OFF:ROWS:IDS.txt ...\n"); return 2; }
     std::string ple_path, outdir = ".", loop_path, loop_coda = "universal";
+    std::filesystem::path pack = std::filesystem::path(argv[1]).parent_path();
     int loop_passes = 2;
     int64_t cells = 8192;
     int K = 256, bench_n = 0;
@@ -65,6 +67,7 @@ int main(int argc, char** argv) {
         else if (a == "--loop-adapter") loop_path = argv[i + 1];
         else if (a == "--loop-passes") loop_passes = std::atoi(argv[i + 1]);
         else if (a == "--loop-coda") loop_coda = argv[i + 1];
+        else if (a == "--pack") pack = argv[i + 1];
         else if (a == "--job") {
             Job j;
             std::string s = argv[i + 1];
@@ -81,7 +84,7 @@ int main(int argc, char** argv) {
     strata::metal_engine::set_model_shard(argv[1]);
     if (!loop_path.empty()) {   // the looped core (Qwen4-35B-A3B-Loop.safetensors)
         strata::metal_engine::loop_coda_set(loop_coda.c_str());
-        strata::metal_engine::loop_adapter_set(loop_path.c_str(), loop_passes);
+        strata::metal_engine::loop_adapter_set(loop_path.c_str(), loop_passes, strata::spec::resolve_think_tokens(pack).end);
     }
     strata::core::SessionState ss;
     std::string err;

@@ -3948,7 +3948,7 @@ def loop_think_id_args(cfg: dict, exe: str | None, tok) -> list[str]:
     cfg_cd_think = cfg.get("loop_cd_thinking")
     if cfg_cd_think is not None and not isinstance(cfg_cd_think, bool):
         raise ValueError(f'"loop_cd_thinking" must be true or false, not {cfg_cd_think!r}')
-    if "--loop-adapter" not in raw_args and "--loop-cd-thinking" not in raw_args and cfg_cd_think is not True:
+    if not any(flag in raw_args for flag in ("--loop-adapter", "--loop-file", "--loop-cd-thinking")) and cfg_cd_think is not True:
         return []
     known_ids = False
     known_flag = False
@@ -3968,14 +3968,8 @@ def loop_think_id_args(cfg: dict, exe: str | None, tok) -> list[str]:
             print("[strata] loop_cd_thinking: this engine binary does not support --loop-cd-thinking; ignoring config key",
                   flush=True)
     if "--loop-cd-think-ids" not in raw_args and known_ids and tok is not None:
-        try:
-            ts = tok.encode("<think>", parse_special=True)
-            te = tok.encode("</think>", parse_special=True)
-        except Exception:  # noqa: BLE001
-            ts, te = (), ()
-        if (len(ts) == 1 and len(te) == 1 and isinstance(ts[0], int) and isinstance(te[0], int)
-                and ts[0] >= 0 and te[0] >= 0 and ts[0] != te[0]):
-            out.extend(["--loop-cd-think-ids", str(ts[0]), str(te[0])])
+        if (ids := qwen4_dialect.think_token_ids(tok)) is not None:
+            out.extend(["--loop-cd-think-ids", str(ids[0]), str(ids[1])])
     return out
 
 

@@ -573,6 +573,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(loan_rules_test tests/prefill/loan_rules_test.cpp)
   target_include_directories(loan_rules_test PRIVATE include)
   add_test(NAME loan_rules_test COMMAND loan_rules_test)
+  # STRATA_LOOP_ANSWER_T1: where the reply drops to one pass and which range the later passes must catch up (no GPU)
+  add_executable(loop_answer_rules_test tests/core/loop_answer_rules_test.cpp)
+  target_include_directories(loop_answer_rules_test PRIVATE include src)
+  add_test(NAME loop_answer_rules_test COMMAND loop_answer_rules_test)
 
   # the GBNF grammar (src/core/grammar.cpp) against fixed expectations: CPU only, needs a Qwen4 pack's tokenizer
   # (STRATA_TEST_QWEN4_PACK) and is a stated skip without one

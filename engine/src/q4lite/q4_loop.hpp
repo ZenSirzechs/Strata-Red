@@ -7,7 +7,7 @@
 //       the layer il runs with core_lora.pass_p.il on both sub-layers; m_prev = h after the pass.
 //   LoRA: y += 0.25 * B (A x), x = the hyper-connection-mixed input of the sub-layer, y = the sub-layer's output before the inject; "attn" on the
 //   token mixer, "mlp" on the MoE block.  The coda layers (28..39) carry coda_lora.<universal|compact>.il (T >= 2 only), their delta times
-//   cd_omega[il - 28] on the tokens from the first </think> (248069) on.
+//   cd_omega[il - 28] on the tokens from the first </think> on.
 // Off (loop_passes < 2) the engine never constructs this class.
 #pragma once
 
@@ -23,7 +23,8 @@ class LoopAdapter {
 public:
     ~LoopAdapter() { destroy(); }
     // coda: "universal" | "compact";  max_tokens: the engine's widest forward()
-    bool load(const std::string& path, const std::string& coda, int passes, int D, int hc, int n_layers, int max_tokens, int device, std::string& err);
+    bool load(const std::string& path, const std::string& coda, int passes, int D, int hc, int n_layers, int max_tokens,
+              int device, std::string& err, int32_t think_end_id = -1);
     void destroy();
 
     int passes() const { return passes_; }
@@ -51,6 +52,7 @@ private:
     std::vector<float> h_flag_;
     int passes_ = 0, D_ = 0, hc_ = 0, n_layers_ = 0, max_tokens_ = 0, device_ = 0, rank_mix_ = 0;
     int core_start_ = 12, core_end_ = 28, coda_n_ = 12;
+    int32_t think_end_id_ = -1;
     int64_t close_pos_ = INT64_MAX;        // position of the first </think> token of the sequence (INT64_MAX: none yet)
     std::string summary_;
     float* up(const std::vector<float>& v, std::string& err);

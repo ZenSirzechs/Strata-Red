@@ -583,7 +583,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     I.moe.tc = opt.moe_tc > 0 && gpu::grouped_tc_available(opt.device);   // the expert codes are read per call (the experts may be loaded after init)
     if (opt.loop_passes >= 2) {   // the owner's Loop: loaded before the mixers so that they know the core range
         I.loop.reset(new LoopAdapter);
-        if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device, err)) return false;
+        if (!I.loop->load(opt.loop_file, opt.loop_coda, opt.loop_passes, c.D, c.hc, c.n_layers, opt.max_tokens, opt.device,
+                          err, opt.think_end_id)) return false;
         opt.loop_core_start = I.loop->core_start();
         opt.loop_core_end = I.loop->core_end();
         if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;

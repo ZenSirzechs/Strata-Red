@@ -1,6 +1,7 @@
 // src/q4lite/sycl/port/q4_main.cpp - strata-q4-lite (Intel SYCL): the Qwen4-35B-A3B .strata engine
 // (Gates G1, G2, G4, G5, G7, G8 + 4K..128K bench + full Control --serve + Tier A/B 8GB..32GB + MTP + Qwen4-DFlash2).
 #include "strata/ling32/ling32_json.hpp"
+#include "strata/spec/think_tokens.hpp"
 #include "strata/ling32/ling32_sk.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -51,6 +52,8 @@ struct Opts {
     std::vector<std::string> image_paths, ignored;
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, bench_gen = 64;
     int mtp_steps = 2, mtp_vocab = 65536, df2_k = 7, loop_passes = -1, parallel = 1;
+    std::string tokenizer;
+    strata::spec::ThinkTokenIds loop_think_ids;
     int embed_host = -1, vram_cap_mib = 0;
     float draft_conf = 0.0f;
     double vram_budget_gb = -1.0, expert_frac = -1.0, vision_idle = 0.0;
@@ -147,6 +150,15 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--draft-conf") o.draft_conf = static_cast<float>(std::atof(next()));
         else if (a == "--loop-adapter" || a == "--loop-file") o.loop_path = next();
         else if (a == "--loop-passes" || a == "--loop") o.loop_passes = std::atoi(next());
+        else if (a == "--tokenizer") o.tokenizer = next();
+        else if (a == "--loop-cd-think-ids") {
+            const std::string_view start = next();
+            const std::string_view end = next();
+            if (!strata::spec::parse_think_token_ids(start, end, o.loop_think_ids)) {
+                std::fprintf(stderr, "--loop-cd-think-ids requires two distinct non-negative token IDs\n");
+                return false;
+            }
+        }
         else if (a == "--effort") {
             const std::string ef = next();
             if (ef == "off" || ef == "none" || ef == "0") o.loop_passes = 0;
@@ -486,7 +498,7 @@ int main(int argc, char** argv) {
 
     std::string err;
     Q4File f;
-    if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
+    if (!f.open(o.model, err, o.loop_passes >= 2)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n",
                 man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
@@ -627,7 +639,12 @@ int main(int argc, char** argv) {
     }
 
     LoopAdapter loop_mod;
+    int32_t think_end_id = -1;
     if (!o.loop_path.empty() && o.loop_passes >= 2) {
+        const auto pack = o.tokenizer.empty() ? std::filesystem::path(o.model).parent_path()
+                                             : std::filesystem::path(o.tokenizer);
+        const std::string_view embedded = o.tokenizer.empty() ? std::string_view(man.tokenizer_json) : std::string_view{};
+        think_end_id = strata::spec::resolve_think_tokens(pack, o.loop_think_ids, man.cfg.V, embedded).end;
         if (!loop_mod.load(o.loop_path, man.tier, o.loop_coda, o.device, err)) {
             std::fprintf(stderr, "Loop load: %s\n", err.c_str());
             return 1;
@@ -677,6 +694,7 @@ int main(int argc, char** argv) {
         eo.act_q8 = o.act_q8;
         eo.device = o.device;
         eo.loop_passes = o.loop_passes;
+        eo.think_end_id = think_end_id;
 
         Q4Engine eng;
         if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err, loop_mod.loaded() ? &loop_mod : nullptr)) {
@@ -833,6 +851,7 @@ int main(int argc, char** argv) {
     eo.device = o.device;
     eo.capture = o.capture;
     eo.loop_passes = o.loop_passes;
+    eo.think_end_id = think_end_id;
 
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err, loop_mod.loaded() ? &loop_mod : nullptr)) {

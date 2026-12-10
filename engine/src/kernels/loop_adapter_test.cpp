@@ -44,8 +44,8 @@ strata::core::SavedConversation make_saved(std::vector<int32_t> ids, uint64_t lo
 
 void test_think_mask_semantics() {
     using namespace strata::kernels;
-    constexpr int32_t TS = 248068;
-    constexpr int32_t TE = 248069;
+    constexpr int32_t TS = 701;
+    constexpr int32_t TE = 913;
     constexpr float W = 0.75f;
 
     // Outside -> <think> (on) -> inside (on) -> </think> (off) -> answer (off)
@@ -103,17 +103,17 @@ void test_think_mask_semantics() {
     CHECK(loop_cd_fill_omega(seq.data(), (int64_t) seq.size(), W, false, TS, TE, false, uncond.data()) == false);
     for (float v : uncond) CHECK(v == W);
 
-    // Invalid think IDs (equal or negative) safely fall back to unconditional / no-op transition.
+    // Invalid think IDs disable thinking-gated LoopCD and leave the span unchanged.
     std::vector<float> bad(seq.size(), -1.0f);
     CHECK(loop_cd_fill_omega(seq.data(), (int64_t) seq.size(), W, true, TS, TS, false, bad.data()) == false);
-    for (float v : bad) CHECK(v == W);
+    for (float v : bad) CHECK(v == 0.0f);
     CHECK(loop_think_state_after(seq.data(), (int64_t) seq.size(), -1, TE, false) == false);
 }
 
 void test_loop_cache_keys() {
     using namespace strata::kernels;
-    constexpr int32_t TS = 248068;
-    constexpr int32_t TE = 248069;
+    constexpr int32_t TS = 701;
+    constexpr int32_t TE = 913;
 
     // Unloaded adapter always produces key 0.
     CHECK(loop_cache_key_for(false, 1, 0.0f, false, TS, TE) == 0);
@@ -148,8 +148,8 @@ void test_cache_and_spill_isolation() {
     using namespace strata::core;
     using namespace strata::kernels;
 
-    const uint64_t k1 = loop_cache_key_for(true, 1, 0.0f, false, 248068, 248069);
-    const uint64_t k2 = loop_cache_key_for(true, 2, 0.5f, true, 248068, 248069);
+    const uint64_t k1 = loop_cache_key_for(true, 1, 0.0f, false, 701, 913);
+    const uint64_t k2 = loop_cache_key_for(true, 2, 0.5f, true, 701, 913);
     CHECK(k1 == 1);
     CHECK(k2 >= 2);
 

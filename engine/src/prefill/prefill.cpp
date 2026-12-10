@@ -4612,12 +4612,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // lpf_split is relative to this read; 0 means off.
     int64_t lpf_split = 0;
 #ifdef STRATA_WITH_LOOP
+    const auto& la_pf = strata::kernels::loop_adapter();
+    const bool loop_on = la_pf.loaded() && !loop_bypass_;
     {
         const int64_t configured_tail = strata::kernels::loop_prefill_fast_tail();
         const int64_t fast_tail = loan_rules::loop_prefill_split_tail(n, configured_tail);
-        const auto& la_s = strata::kernels::loop_adapter();
-        if (fast_tail >= 0 && la_s.loaded() && !loop_bypass_ && la_s.num_passes > 1 && cyc_vis_ == nullptr &&
-            hand_in_ == nullptr && next_ == nullptr && LB <= la_s.core_start && (LE < 0 || LE >= la_s.core_end)) {
+        if (fast_tail >= 0 && loop_on && la_pf.num_passes > 1 && cyc_vis_ == nullptr &&
+            hand_in_ == nullptr && next_ == nullptr && LB <= la_pf.core_start && (LE < 0 || LE >= la_pf.core_end)) {
             lpf_split = n - fast_tail;
             std::fprintf(stderr, "strata prefill: STRATA_LOOP_PREFILL_FAST: tokens [%lld, %lld) run the core once, the last %lld the full loop\n",
                          (long long) pos0, (long long) (pos0 + lpf_split), (long long) fast_tail);
@@ -4628,6 +4629,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fprintf(stderr, "strata prefill: STRATA_LOOP_PREFILL_FAST does not apply to this read (needs an active loop adapter, a single stage and more tokens than the tail): full loop\n");
             }
         }
+    }
+    if (ss.loop_stale_from >= 0) {
+        ss.loop_stale_from = strata::kernels::loop_stale_after_rewind(ss.loop_stale_from, pos0);
+        if (loop_on && lpf_split == 0 && !core::conversation_loop_carry(ss, g, pos0, err)) return false;
     }
 #endif
     // the chunk that starts at c0: C tokens, ended at lpf_split when that lies ahead
@@ -4678,8 +4683,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
 #endif
 #ifdef STRATA_WITH_LOOP
-    const auto& la_pf = strata::kernels::loop_adapter();
-    const bool loop_on = la_pf.loaded() && !loop_bypass_;
     const float eff_cd_omega = loop_on ? (loop_req_set_ ? loop_cd_omega_ : la_pf.cd_omega) : 0.0f;
     const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la_pf.cd_thinking;
     std::vector<float> cd_omega_host;
@@ -4937,56 +4940,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         // STRATA_LOOP_PREFILL_FAST: a chunk before the split runs the core's first pass only
         const bool chunk_fast = lpf_split > 0 && c0 < lpf_split;
-        if (lpf_split > 0 && c0 == lpf_split) {
-            // The full loop starts here. Carry this read's pass 0 state, keeping the later passes' cached prefix K/V.
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                err = "prefill: STRATA_LOOP_PREFILL_FAST: the device failed before the pass-state carry";
-                return false;
-            }
-            const int64_t I_q = std::max<int64_t>(g.qsa_interval, 1);
-            core::ConversationStateSizes zs;
-            if (!core::conversation_session_sizes(g, ss, zs, err)) return false;
-            const size_t blk = (size_t) strata::kernels::qsa_real_shapes().idx_block;
-            const auto full_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, false);
-            int64_t carried_q = 0, carried_g = 0;
-            for (const strata::kernels::LoopStep& xs : full_plan) {
-                if (xs.pass == 0) continue;
-                if (xs.qsa_slot >= 0) {
-                    const core::QsaState& from = ss.qsa_states[xs.layer / I_q];
-                    const core::QsaState& to = ss.qsa_states[xs.qsa_slot];
-                    if (!core::conversation_kv_copy(from, to, g, p0, true, err, false, pos0)) {
-                        err = "prefill: STRATA_LOOP_PREFILL_FAST: " + err;
-                        return false;
-                    }
-                    // the indexer's running state (the raw tail of the block being filled, its block position) and the
-                    // spare row: what a checkpoint restore sets (conversation_checkpoint_copy)
-                    if (cudaMemcpy(to.idx_tail, from.idx_tail, zs.tail, cudaMemcpyDeviceToDevice) != cudaSuccess ||
-                        cudaMemcpy(to.idx_dead, from.idx_dead, zs.dead, cudaMemcpyDeviceToDevice) != cudaSuccess ||
-                        cudaMemcpy(to.idx_block_pos, from.idx_block_pos, zs.block_pos, cudaMemcpyDeviceToDevice) != cudaSuccess ||
-                        cudaMemcpy(to.idx_pooled + (size_t) (p0 / (int64_t) blk) * (size_t) g.idx_key_dim, from.idx_dead, zs.dead,
-                                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
-                        err = std::string("prefill: STRATA_LOOP_PREFILL_FAST: the indexer state copy failed: ") + cudaGetErrorString(cudaGetLastError());
-                        return false;
-                    }
-                    ++carried_q;
-                } else if (xs.gdn_slot >= 0) {
-                    const int64_t base_g = xs.layer - xs.layer / I_q;
-                    if (cudaMemcpy(ss.gdn_state + (size_t) (xs.gdn_slot - ss.gdn_ord0) * gdn_floats,
-                                   ss.gdn_state + (size_t) (base_g - ss.gdn_ord0) * gdn_floats, (size_t) gdn_floats * sizeof(float),
-                                   cudaMemcpyDeviceToDevice) != cudaSuccess) {
-                        err = std::string("prefill: STRATA_LOOP_PREFILL_FAST: the GDN state copy failed: ") + cudaGetErrorString(cudaGetLastError());
-                        return false;
-                    }
-                    ++carried_g;
-                }
-            }
-            if (cudaDeviceSynchronize() != cudaSuccess) {
-                err = "prefill: STRATA_LOOP_PREFILL_FAST: the device failed in the pass-state carry";
-                return false;
-            }
-            std::fprintf(stderr, "strata prefill: STRATA_LOOP_PREFILL_FAST: carried pass 0's state into %lld attention and %lld GDN pass states at token %lld\n",
-                         (long long) carried_q, (long long) carried_g, (long long) p0);
-        }
+        if (lpf_split > 0 && c0 == lpf_split && !core::conversation_loop_carry(ss, g, p0, err, pos0))
+            return false;
         auto loop_plan =
             cyc_vis_ != nullptr ? cyc_vis_->steps
                                 : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, loop_bypass_);

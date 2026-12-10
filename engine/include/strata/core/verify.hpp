@@ -285,6 +285,9 @@ public:
     /// (`cd_omega`, optional `<think>`-span gating starting from `in_thinking`).
     bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err);
 
+    /// Switch at a committed window boundary and mark the first position handled by the stock graph bank.
+    bool start_loop_answer(int64_t pos0, std::string& err);
+
     /// Update the committed `<think>`-span tracking state on this stage and any successors without changing `passes`.
     void set_loop_cd_in_thinking(bool in_thinking);
 #endif

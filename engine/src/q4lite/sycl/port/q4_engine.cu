@@ -379,7 +379,7 @@ bool Q4Engine::rollback(int n_keep, std::string& err) {
         const int tok = I.ids_verify[static_cast<size_t>(i)];
         I.ple_ctx[0] = I.ple_ctx[1];
         I.ple_ctx[1] = tok;
-        if (tok == LoopAdapter::kThinkCloseId) I.after_think = true;
+        if (opt.think_end_id >= 0 && tok == opt.think_end_id) I.after_think = true;
     }
     pos_ = I.pos_save + n_keep;
     I.verify_pending = false;
@@ -628,11 +628,11 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
                 if (!run_layer(il, p_idx, &I.loop->core_pass[lora_slot][il - LoopAdapter::kCoreStart], nullptr)) return false;
             }
         }
-        // Build sticky post-</think> (248069) mask per token in [0..N)
+        // Build the sticky post-</think> mask for this window.
         bool at_cur = I.after_think;
         std::vector<uint8_t> at_flags(static_cast<size_t>(N), 0);
         for (int i = 0; i < N; ++i) {
-            if (ids[i] == LoopAdapter::kThinkCloseId) at_cur = true;
+            if (opt.think_end_id >= 0 && ids[i] == opt.think_end_id) at_cur = true;
             at_flags[static_cast<size_t>(i)] = at_cur ? 1 : 0;
         }
         for (int c_idx = 0; c_idx < 12; ++c_idx) {
@@ -698,7 +698,7 @@ bool Q4Engine::forward_impl(const int* ids, int N, const Q4VisionSpan* spans, si
     for (int i = 0; i < N; ++i) {
         I.ple_ctx[0] = I.ple_ctx[1];
         I.ple_ctx[1] = ids[i];
-        if (ids[i] == LoopAdapter::kThinkCloseId) I.after_think = true;
+        if (opt.think_end_id >= 0 && ids[i] == opt.think_end_id) I.after_think = true;
     }
     pos_ += N;
     last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

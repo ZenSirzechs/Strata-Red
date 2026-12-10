@@ -31,6 +31,7 @@ struct EngineOptions {
     int device = 0;
     int moe_tc_min_n = 16;       // routed experts of batches with at least this many tokens: grouped XMX/TC kernels
     int loop_passes = 0;         // >= 2 enables Dual-Coda Loop Adapter passes (2 = 1 extra pass, 3 = 2 extra passes)
+    int32_t think_end_id = -1;   // </think> from the tokenizer
 };
 
 class Mixers;

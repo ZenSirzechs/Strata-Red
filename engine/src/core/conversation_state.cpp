@@ -317,6 +317,10 @@ namespace {
 bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const ModelGeometry& g, std::string& error,
                      bool& staged) {
     staged = false;
+#ifdef STRATA_WITH_LOOP
+    if (!strata::kernels::loop_passes_checkpointable(ss.loop_stale_from, (int64_t) c.ids.size()))
+        return fail(error, "later loop passes must be carried before saving a checkpoint");
+#endif
     const auto j0 = std::chrono::steady_clock::now();
     conversation_checkpoint_join(nullptr);   // (the staging buffer is reused)
     if (std::getenv("STRATA_PARK_TRACE")) std::fprintf(stderr, "strata parktrace: save join %.2f ms\n",
@@ -484,11 +488,19 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
-    return sync(error);
+    if (!sync(error)) return false;
+#ifdef STRATA_WITH_LOOP
+    ss.loop_stale_from = strata::kernels::loop_stale_after_rewind(ss.loop_stale_from, (int64_t) tokens);
+#endif
+    return true;
 }
 
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
                                   const ModelGeometry& g, std::string& error, bool queued) {
+#ifdef STRATA_WITH_LOOP
+    if (!strata::kernels::loop_passes_checkpointable(from.loop_stale_from, (int64_t) ids.size()))
+        return fail(error, "later loop passes must be carried before copying a checkpoint");
+#endif
     // conversation_checkpoint_save(from) + conversation_checkpoint_restore(to) without the host image, for two
     // sessions carved alike on the same device (a stage's own session and its batch slots): the same bytes into
     // the same places, through copy() like the restore (the private non-blocking stream, complete on return unless
@@ -516,6 +528,9 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
     const size_t tokens = ids.size();
     to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
     to.ple_prev[1] = tokens >= 1 ? ids[tokens - 1] : -1;
+#ifdef STRATA_WITH_LOOP
+    to.loop_stale_from = -1;
+#endif
     return true;
 }
 
@@ -928,6 +943,9 @@ ConversationSwap conversation_snapshot_swap(ConversationSwapPlan& plan, SavedCon
             return written ? ConversationSwap::transfer_failed : ConversationSwap::unavailable;
         }
         if (!conversation_checkpoint_restore(incoming.live, ss, g, error)) return ConversationSwap::transfer_failed;
+#ifdef STRATA_WITH_LOOP
+        ss.loop_stale_from = -1;
+#endif
         conversation_kv_swap_publish(plan, incoming, captured, g);
         outgoing = std::move(captured);
         return ConversationSwap::swapped;
@@ -950,6 +968,9 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
             return ConversationRestore::transfer_failed;
     if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
         !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+#ifdef STRATA_WITH_LOOP
+    ss.loop_stale_from = -1;
+#endif
     return ConversationRestore::restored;
 }
 
@@ -1023,6 +1044,9 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
             return ConversationRestore::transfer_failed;
     if (draft && !conversation_kv_restore_prefix(image.kv.back(), *draft, g, captured, upto, false, error))
         return ConversationRestore::transfer_failed;
+#ifdef STRATA_WITH_LOOP
+    ss.loop_stale_from = -1;
+#endif
     return ConversationRestore::restored;
 }
 } // namespace strata::core

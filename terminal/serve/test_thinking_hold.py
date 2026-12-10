@@ -324,7 +324,7 @@ class SamplerObject(HoldCase):
 
 class HoldKey(unittest.TestCase):
     def test_the_gen_key(self):
-        self.assertEqual(StrataEngine.sampling_keys({HOLD_KEY: (512, 248069)}), " hold=512:248069")
+        self.assertEqual(StrataEngine.sampling_keys({HOLD_KEY: (512, 913)}), " hold=512:913")
 
     def test_only_the_servers_own_value_is_sent(self):
         for v in ([512, 1], (0, 1), (5, -1), (5,), ("5", 1), (True, 1), None, 7):

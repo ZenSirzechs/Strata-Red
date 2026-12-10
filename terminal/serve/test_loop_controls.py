@@ -105,9 +105,9 @@ class LoopSamplingKeysAndValidation(unittest.TestCase):
         class FakeTok:
             def encode(self, text, parse_special=False):
                 if parse_special and text == "<think>":
-                    return [248068]
+                    return [701]
                 if parse_special and text == "</think>":
-                    return [248069]
+                    return [913]
                 return [1, 2]
 
         with tempfile.TemporaryDirectory() as d:
@@ -122,7 +122,7 @@ class LoopSamplingKeysAndValidation(unittest.TestCase):
             # With --loop-adapter -> injects tokenizer's <think>/<\/think> IDs automatically.
             self.assertEqual(
                 loop_think_id_args({"args": ["--loop-adapter", "a.safetensors"]}, str(new_exe), FakeTok()),
-                ["--loop-cd-think-ids", "248068", "248069"],
+                ["--loop-cd-think-ids", "701", "913"],
             )
             # Config "loop_cd_thinking": true adds both flags when missing from args.
             self.assertEqual(
@@ -131,7 +131,7 @@ class LoopSamplingKeysAndValidation(unittest.TestCase):
                     str(new_exe),
                     FakeTok(),
                 ),
-                ["--loop-cd-thinking", "--loop-cd-think-ids", "248068", "248069"],
+                ["--loop-cd-thinking", "--loop-cd-think-ids", "701", "913"],
             )
             # Explicit --loop-cd-think-ids in args or user_args is preserved without duplicates.
             self.assertEqual(
@@ -165,8 +165,8 @@ class LoopSamplingKeysAndValidation(unittest.TestCase):
         self.assertIn("--loop-cd-thinking", user_args.USER_KEPT_FLAGS)
         self.assertIn("--loop-cd-think-ids", user_args.USER_KEPT_FLAGS)
         self.assertEqual(
-            user_args.set_flag([], "--loop-cd-think-ids", "248068 248069"),
-            ["--loop-cd-think-ids", "248068", "248069"],
+            user_args.set_flag([], "--loop-cd-think-ids", "701 913"),
+            ["--loop-cd-think-ids", "701", "913"],
         )
 
 

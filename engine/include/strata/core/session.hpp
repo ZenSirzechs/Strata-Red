@@ -31,6 +31,9 @@ namespace strata::core {
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
     int64_t max_cells = 0;
+#ifdef STRATA_WITH_LOOP
+    int64_t loop_stale_from = -1;   ///< First position assigned to stock answer decode, or -1 when all passes are current.
+#endif
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)

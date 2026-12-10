@@ -604,7 +604,7 @@ REF_TOKENIZER = {
     "bos": 248044, "eos": 248046, "pad_flash_next": 248044, "pad_qwen36": 248055,
     "key_tokens": {"<|endoftext|>": 248044, "<|im_start|>": 248045, "<|im_end|>": 248046, "<|vision_start|>": 248053,
                    "<|vision_end|>": 248054, "<|image_pad|>": 248056, "<tool_call>": 248058, "</tool_call>": 248059,
-                   "<tool_response>": 248066, "</tool_response>": 248067, "<think>": 248068, "</think>": 248069},
+                   "<tool_response>": 248066, "</tool_response>": 248067},
 }
 KNOWN_TEMPLATES = {
     "12827f24b742": "Qwen3.8-Flash-Next (serve/chat_template.jinja; also the Unsloth, GSQ-RCO, Coder and Gyro files)",
@@ -645,6 +645,7 @@ def tokenizer_report(md: dict, build: bool, text_probe: bool = True) -> dict:
     r["same_vocabulary_as_flash_next"] = (r["tokens_sha256"] == REF_TOKENIZER["tokens_sha256"] and
                                           r.get("merges_sha256") == REF_TOKENIZER["merges_sha256"])
     by_text = {t: i for i, t, _ in special}
+    r["think_token_ids"] = {tag: by_text.get(tag) for tag in ("<think>", "</think>")}
     diffs = []
     for text, want in REF_TOKENIZER["key_tokens"].items():
         got = by_text.get(text)

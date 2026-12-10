@@ -10,7 +10,8 @@ When `--loop-adapter` is omitted, Strata runs the stock 48-layer forward path.
 - `--loop-passes N`: number of recurrent passes `T` over the core layers `[core_start, core_end)` (default `2` when `--loop-adapter` is set; supports `2..8`).
 - `--loop-cd-omega F`: optional ratio-preserving LoopCD-Hidden weight applied after the final recurrent pass (default `0.0`).
 - `--loop-cd-thinking`: opt-in `<think>...</think>` gating for LoopCD-Hidden (`default_thinking=false, include_end_token=false` semantics). When omitted, `--loop-cd-omega` applies unconditionally to every token (legacy behavior). When enabled, LoopCD-Hidden is applied starting on `<think>` through the token before `</think>`, and leaves `</think>` and all non-thinking tokens bit-identical to `omega = 0.0`.
-- `--loop-cd-think-ids START END`: token IDs for `<think>` and `</think>` used by `--loop-cd-thinking` (default `248068 248069` for `Qwen3.8-Flash-Next`; `serve/server.py` also auto-resolves them from the loaded tokenizer when not explicitly set).
+- `--loop-cd-think-ids START END` overrides the tokenizer's IDs for `<think>` and `</think>`. The engine reads the IDs from the model's tokenizer by default. Thinking gates stay off when the tokenizer has no usable pair.
+- For a standalone Q4 Lite run with the tokenizer stored separately, pass its directory with `--tokenizer DIR`.
 
 ## Per-Request Serving Controls (`--serve` / `serve/server.py`)
 

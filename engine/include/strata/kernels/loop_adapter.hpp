@@ -38,7 +38,7 @@ enum class LoopTarget : int {
 };
 
 /// think_start_id value that selects the "sticky close" gate of the dual-coda format: the per-token flag is 1 from the
-/// first `</think>` token (inclusive) to the end of the sequence (the trainer's `cumsum(ids == 248069) > 0`).
+/// first `</think>` token (inclusive) to the end of the sequence.
 constexpr int32_t kLoopStickyClose = -2;
 
 struct LoopLoraPair {
@@ -75,8 +75,8 @@ struct LoopAdapter {
     float lora_alpha = 32.0f;
     float cd_omega = 0.0f;
     bool cd_thinking = false;      ///< --loop-cd-thinking: gate LoopCD-Hidden to active <think>...</think> spans
-    int32_t think_start_id = 248068; ///< <think> special token ID (default: Qwen3.8-Flash-Next)
-    int32_t think_end_id = 248069;   ///< </think> special token ID (default: Qwen3.8-Flash-Next)
+    int32_t think_start_id = -1;     ///< <think> token ID from the model tokenizer, or the sticky-close sentinel
+    int32_t think_end_id = -1;       ///< </think> token ID from the model tokenizer
     int64_t n_layers = 48;
     int64_t n_embd = 2560;
     int64_t hc = 4;
@@ -130,7 +130,7 @@ const LoopAdapter& loop_adapter();
 /// its own upload stream when this callback is supplied.
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega, int64_t n_layers,
                        int64_t n_embd, int64_t hc, std::string& summary, std::string& err, bool cd_thinking = false,
-                       int32_t think_start_id = 248068, int32_t think_end_id = 248069,
+                       int32_t think_start_id = -1, int32_t think_end_id = -1,
                        const std::function<bool()>& before_upload = {});
 
 /// strata_dual_coda_loop_v1 files only: which coda LoRA set to use ("universal" for Ultra / Balanced / GGUF quants,
@@ -171,6 +171,34 @@ inline bool loop_think_state_after(const Token* tokens, int64_t n, int32_t think
     return s;
 }
 
+/// The next window's position if this commit contains the reply's closing think token, or -1.
+/// Scan committed inputs only. A tree commit gives their row order in path.
+constexpr int64_t loop_answer_switch_after_commit(const int32_t* tokens, int64_t kept, int64_t pos0,
+                                                  int64_t reply_from, int32_t think_end_id,
+                                                  const int32_t* path = nullptr) {
+    if (think_end_id < 0) return -1;
+    const int64_t first = reply_from > pos0 ? reply_from - pos0 : 0;
+    for (int64_t i = first; i < kept; ++i)
+        if (tokens[path ? path[i] : i] == think_end_id) return pos0 + kept;
+    return -1;
+}
+
+/// A prefix ending at or before the first stale token has complete later-pass state.
+constexpr int64_t loop_stale_after_rewind(int64_t stale_from, int64_t upto) {
+    return stale_from >= 0 && stale_from < upto ? stale_from : -1;
+}
+
+/// Earliest token to carry. A fast read also needs to fill its pass-0-only prefix.
+constexpr int64_t loop_pass_carry_from(int64_t stale_from, int64_t upto, int64_t fast_from = -1) {
+    const int64_t stale = loop_stale_after_rewind(stale_from, upto);
+    const int64_t fast = loop_stale_after_rewind(fast_from, upto);
+    return fast >= 0 && (stale < 0 || fast < stale) ? fast : stale;
+}
+
+constexpr bool loop_passes_checkpointable(int64_t stale_from, int64_t upto) {
+    return loop_stale_after_rewind(stale_from, upto) < 0;
+}
+
 /// Fill `omega_out[0 .. n-1]` with per-token effective LoopCD-Hidden weights for `tokens[0 .. n-1]`,
 /// returning the updated thinking-span state after `tokens[n-1]`.
 /// When `cd_thinking` is false, fills every entry with `omega` (unconditional legacy behavior).
@@ -187,9 +215,13 @@ inline bool loop_cd_fill_omega(const Token* tokens, int64_t n, float omega, bool
         }
         return s;
     }
-    if (!cd_thinking || think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id) {
+    if (!cd_thinking) {
         for (int64_t i = 0; i < n; ++i) omega_out[i] = omega;
         return s;
+    }
+    if (think_start_id < 0 || think_end_id < 0 || think_start_id == think_end_id) {
+        for (int64_t i = 0; i < n; ++i) omega_out[i] = 0.0f;
+        return false;
     }
     for (int64_t i = 0; i < n; ++i) {
         s = loop_think_step(s, (int64_t) tokens[i], think_start_id, think_end_id);
@@ -202,7 +234,7 @@ inline bool loop_cd_fill_omega(const Token* tokens, int64_t n, float omega, bool
 /// Returns 0 when no loop adapter is loaded, 1 for stock T=1 single-pass bypass (invariant to LoopCD settings),
 /// and a non-zero hash >= 2 encoding `(active_passes, cd_omega, cd_thinking, think_ids)` for looped T >= 2 requests.
 inline uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omega, bool cd_thinking,
-                                   int32_t think_start_id, int32_t think_end_id) {
+                                   int32_t think_start_id, int32_t think_end_id, bool answer_t1 = false) {
     if (!loaded) return 0;
     if (active_passes <= 1) return 1;
     uint32_t obits = 0;
@@ -222,6 +254,10 @@ inline uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omeg
         mix((uint64_t) (uint32_t) think_start_id);
         mix((uint64_t) (uint32_t) think_end_id);
     }
+    if (answer_t1) {
+        mix(0x4c50414e53570001ull);
+        mix((uint64_t) (uint32_t) think_end_id);
+    }
     return h < 2 ? h + 2 : h;
 }
 
@@ -236,9 +272,15 @@ inline int64_t loop_prefill_fast_tail() {
     return v < 0 ? 0 : (int64_t) v;
 }
 
-inline uint64_t loop_cache_key(int active_passes, float cd_omega, bool cd_thinking) {
+inline bool loop_answer_t1_enabled() {
+    const char* e = std::getenv("STRATA_LOOP_ANSWER_T1");
+    return e != nullptr && std::strcmp(e, "1") == 0;
+}
+
+inline uint64_t loop_cache_key(int active_passes, float cd_omega, bool cd_thinking, bool answer_t1 = false) {
     const LoopAdapter& la = loop_adapter();
-    uint64_t k = loop_cache_key_for(la.loaded(), active_passes, cd_omega, cd_thinking, la.think_start_id, la.think_end_id);
+    uint64_t k = loop_cache_key_for(la.loaded(), active_passes, cd_omega, cd_thinking, la.think_start_id,
+                                    la.think_end_id, answer_t1);
     const int64_t fast_tail = k >= 2 ? loop_prefill_fast_tail() : -1;
     if (fast_tail >= 0) {   // a state made by the fast prefill must never be reused as a fully looped one (or one with another tail)
         // Version 2 also excludes older images that may contain a checkpoint saved before the pass-state carry.

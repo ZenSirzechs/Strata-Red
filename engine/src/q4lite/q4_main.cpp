@@ -12,6 +12,7 @@
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
+#include "strata/spec/think_tokens.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include "q4_engine.hpp"
@@ -79,6 +80,8 @@ struct Opts {
     bool lookup_set = false, rdna23_selftest = false;
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
     int loop_passes = 0;
+    std::string tokenizer;
+    strata::spec::ThinkTokenIds loop_think_ids;
     // pictures (q4_vision.hpp): --vision Vision.strata; the weights go to the card at the first picture (a picture that does not fit is read by the CPU encoder)
     std::string vision, vision_device = "auto", encode_image;   // --vision FILE, --vision-device auto|gpu|cpu, --encode-image PICTURE --out FILE (SVE1 record, the reader's own output: the gate against strata-vision)
     long long vision_max_pixels = 0;    // --vision-max-pixels N (the default budget is 1024 picture tokens = 1,048,576 pixels)
@@ -243,6 +246,15 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--encode-image") o.encode_image = next();
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
+        else if (a == "--tokenizer") o.tokenizer = next();
+        else if (a == "--loop-cd-think-ids") {
+            const std::string_view start = next();
+            const std::string_view end = next();
+            if (!strata::spec::parse_think_token_ids(start, end, o.loop_think_ids)) {
+                std::fprintf(stderr, "--loop-cd-think-ids requires two distinct non-negative token IDs\n");
+                return false;
+            }
+        }
         else if (a == "--loop-coda") o.loop_coda = next();
         else if (const int ar = ignored_flag_arity(a); ar >= 0) {
             std::string w = a;
@@ -428,7 +440,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-q4-lite: note: %s is accepted and ignored (that feature is not built into this engine yet)\n", w.c_str());
     std::string err;
     Q4File f;
-    if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
+    if (!f.open(o.model, err, !o.loop_file.empty())) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
     bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
@@ -610,6 +622,10 @@ int main(int argc, char** argv) {
         if (!o.mtp.empty()) { std::fprintf(stderr, "q4lite: --loop: the MTP drafter is off while the Loop runs\n"); o.mtp.clear(); }
         eo.loop_passes = o.loop_passes;
         eo.loop_file = o.loop_file;
+        const auto pack = o.tokenizer.empty() ? std::filesystem::path(o.model).parent_path()
+                                             : std::filesystem::path(o.tokenizer);
+        const std::string_view embedded = o.tokenizer.empty() ? std::string_view(man.tokenizer_json) : std::string_view{};
+        eo.think_end_id = strata::spec::resolve_think_tokens(pack, o.loop_think_ids, man.cfg.V, embedded).end;
         eo.loop_coda = o.loop_coda == "auto" ? (tier.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
     }
     Q4Engine eng;

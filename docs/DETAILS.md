@@ -872,6 +872,14 @@ one GPU. The last `STRATA_LOOP_PREFILL_TAIL` tokens of each read run the full lo
 This also works when a read resumes from the conversation cache. Each pass keeps the attention keys and values it
 already had for the cached tokens. Periodic and rotating checkpoints resume after the first full-loop chunk.
 
+Set `STRATA_LOOP_ANSWER_T1=1` to opt in on a single-stage loop build. After the reply commits `</think>`, the next
+decode window starts using one pass for the rest of that reply. The engine fills in the later passes' cache from
+the first pass before it needs the full loop again or saves the conversation. Measured on an RTX 3070 Laptop GPU,
+Qwen4-35B-A3B GSQ-RCO IQ3_XXS with the 3-pass loop, 3 replies of about 500 thinking and 500 answer tokens: the answer
+streams at 104.8 tokens per second instead of 60.2; the thinking speed does not change. In 3 two-turn chats the second
+turn recalled a code the model had written in its one-pass answer (3 of 3). Answer quality against the full loop was not
+measured here.
+
 ### Conversation cache
 
 A request that continues a chat reads only the part after what the engine already holds: the live session, or one of the

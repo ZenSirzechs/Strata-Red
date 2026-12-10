@@ -11,7 +11,6 @@
 namespace strata::q4lite {
 namespace {
 
-constexpr int kThinkEnd = 248069;   // </think>
 constexpr float kLoraScale = 0.25f;
 constexpr int kMaxRank = 128;
 constexpr int kTG = 256;
@@ -181,8 +180,10 @@ void LoopAdapter::destroy() {
     passes_ = 0;
 }
 
-bool LoopAdapter::load(const std::string& path, const std::string& coda, int passes, int D, int hc, int n_layers, int max_tokens, int device, std::string& err) {
+bool LoopAdapter::load(const std::string& path, const std::string& coda, int passes, int D, int hc, int n_layers,
+                       int max_tokens, int device, std::string& err, int32_t think_end_id) {
     destroy();
+    think_end_id_ = think_end_id;
     if (passes < 2 || passes > 3) { err = "loop: --loop must be 2 or 3 (the file holds core_lora.pass_1 and pass_2)"; return false; }
     if (coda != "universal" && coda != "compact") { err = "loop: --loop-coda must be universal or compact"; return false; }
     std::ifstream f(path, std::ios::binary);
@@ -273,7 +274,8 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
 void LoopAdapter::set_flags(const int* ids, int N, int pos0, cudaStream_t s) {
     if (pos0 == 0 || pos0 <= close_pos_) close_pos_ = INT64_MAX;   // a new sequence, or a rewind to / before the first </think>
     for (int t = 0; t < N; ++t) {
-        if (close_pos_ == INT64_MAX && ids[t] == kThinkEnd) close_pos_ = static_cast<int64_t>(pos0) + t;
+        if (think_end_id_ >= 0 && close_pos_ == INT64_MAX && ids[t] == think_end_id_)
+            close_pos_ = static_cast<int64_t>(pos0) + t;
         h_flag_[t] = static_cast<int64_t>(pos0) + t >= close_pos_ ? 1.0f : 0.0f;
     }
     cudaMemcpyAsync(d_flag_, h_flag_.data(), static_cast<size_t>(N) * sizeof(float), cudaMemcpyHostToDevice, s);

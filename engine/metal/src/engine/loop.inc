@@ -11,6 +11,7 @@
 namespace {
 std::string g_loop_path;   // --loop-adapter
 int g_loop_passes = 0;     // --loop-passes (0: kLoopDefaultPasses)
+int32_t g_loop_think_end = -1;
 
 constexpr int kLoopDefaultPasses = 2;       // T when --loop-passes is not given (the checkpoint's evaluated setting)
 constexpr int kLoopMaxPasses = 8;           // the checkpoint's pass_delta / rem_delta rows (7 extra passes)
@@ -53,9 +54,10 @@ bool loop_json_str_is(const std::string& s, const char* key, const char* want) {
 }
 }  // namespace
 
-void loop_adapter_set(const char* path, int passes) {
+void loop_adapter_set(const char* path, int passes, int32_t think_end_id) {
     g_loop_path = path ? path : "";
     g_loop_passes = passes;
+    g_loop_think_end = think_end_id;
 }
 bool loop_adapter_wanted() { return !g_loop_path.empty(); }
 void loop_coda_set(const char* sel) { g_loop_coda = sel ? sel : "universal"; }
@@ -392,11 +394,11 @@ void Window::loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::
 void Window::loop_flags(const int32_t* tokens, int Tn, int64_t pos0) {
     if (!lp_ || !lp_->dual) return;
     LoopA& L = *lp_;
-    constexpr int32_t kThinkEnd = 248069;
     if (pos0 == 0 || pos0 <= L.close_pos) L.close_pos = INT64_MAX;
     float* f = L.flag.as<float>();
     for (int t = 0; t < Tn; ++t) {
-        if (L.close_pos == INT64_MAX && tokens[t] == kThinkEnd) L.close_pos = pos0 + t;
+        if (g_loop_think_end >= 0 && L.close_pos == INT64_MAX && tokens[t] == g_loop_think_end)
+            L.close_pos = pos0 + t;
         f[t] = pos0 + t >= L.close_pos ? 1.0f : 0.0f;
     }
 }

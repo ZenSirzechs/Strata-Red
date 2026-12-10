@@ -35,7 +35,6 @@ public:
     static constexpr int kCodaEnd   = 40;   // exclusive: layers 28..39 (12 layers)
     static constexpr int kRankLora  = 128;
     static constexpr int kRankMix   = 56;
-    static constexpr int kThinkCloseId = 248069;   // </think>
     static constexpr float kLoraScale  = 0.25f;
 
     LoopAdapter() = default;

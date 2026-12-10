@@ -8,6 +8,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 TERMINAL = Path(__file__).resolve().parents[1]
 for p in (TERMINAL, TERMINAL / "tools"):
@@ -64,6 +65,11 @@ class Template(unittest.TestCase):
 
 
 class Efforts(unittest.TestCase):
+    def test_thinking_tags_come_from_the_loaded_vocabulary(self):
+        self.assertEqual(D.think_token_ids(SimpleNamespace(ids={"<think>": 123, "</think>": 456})), (123, 456))
+        self.assertIsNone(D.think_token_ids(SimpleNamespace(ids={"<think>": 123})))
+        self.assertIsNone(D.think_token_ids(SimpleNamespace(ids={"<think>": 123, "</think>": 123})))
+
     def test_client_words(self):
         self.assertEqual(D.effort_kwargs("high"), {"reasoning_effort": "high"})      # not xhigh, unlike Flash-Next
         self.assertEqual(D.effort_kwargs("medium"), {"reasoning_effort": "high"})
