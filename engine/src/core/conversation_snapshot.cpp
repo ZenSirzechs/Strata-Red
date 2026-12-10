@@ -630,7 +630,11 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
 } // namespace
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
-                          int64_t upto, bool index, std::string& error, bool queued) {
+                          int64_t upto, bool index, std::string& error, bool queued, int64_t first) {
+    if (first < 0 || first > upto) {
+        error = "conversation snapshot: invalid K/V copy range";
+        return false;
+    }
     Layout lf{}, lt{};
     if (!layout(from, g, upto, index, lf, error) || !valid(from, lf, upto, error) ||
         !layout(to, g, upto, index, lt, error) || !valid(to, lt, upto, error)) return false;
@@ -640,6 +644,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         error = "conversation snapshot: direct K/V copy between different layouts";
         return false;
     }
+    if (first > 0 && first == upto) return true;
     // The same bytes conversation_kv_save + conversation_kv_restore move, without the host image: each part
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
@@ -650,15 +655,50 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-        const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
-        if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+        auto copy = [&](size_t offset, size_t bytes) {
+            const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(dst[i]) + offset,
+                                                                        static_cast<const uint8_t*>(src[i]) + offset,
+                                                                        bytes, queued);
+            if (e == cudaSuccess) return true;
+            error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e);
+            return false;
+        };
+        if (first == 0) {
+            if (!copy(0, sizes[i])) return false;
+        } else if (i == 4) {
+            // The block straddling first may now be complete; its pooled key came from the source's tail.
+            const size_t offset = (size_t) (first / strata::kernels::qsa_real_shapes().idx_block) *
+                                  (sizes[i] / (size_t) lf.pooled_rows);
+            if (!copy(offset, sizes[i] - offset)) return false;
+        } else {
+            // The authoritative layout is [page][head][cell in page], including the compact data and scales.
+            // Copy full pages in one span and partial pages head by head.
+            const size_t heads = (size_t) g.n_head_kv;
+            const size_t row_bytes = sizes[i] / (size_t) lf.cells / heads;
+            const int64_t page = lf.page_size;
+            const int64_t full_end = upto - upto % page;
+            for (int64_t at = first; at < upto;) {
+                const int64_t in_page = at % page;
+                if (in_page == 0 && at < full_end) {
+                    if (!copy((size_t) at * heads * row_bytes, (size_t) (full_end - at) * heads * row_bytes)) return false;
+                    at = full_end;
+                } else {
+                    const int64_t cells = std::min(page - in_page, upto - at);
+                    const size_t row0 = (size_t) (at - in_page) * heads + (size_t) in_page;
+                    for (size_t h = 0; h < heads; ++h)
+                        if (!copy((row0 + h * (size_t) page) * row_bytes, (size_t) cells * row_bytes)) return false;
+                    at += cells;
+                }
+            }
+        }
     }
     if (queued && to.kv_mode != 0) {
         const cudaError_t e = conversation_detail::order_after_queued();
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
     bool resident = false;
-    if (!copy_residency(from, to, g, queued, resident, error)) return false;
+    // Only a prefix copy can use the source's whole resident pages and map.
+    if (first == 0 && !copy_residency(from, to, g, queued, resident, error)) return false;
     if (resident) {
         const auto status = cudaGetLastError();
         if (status == cudaSuccess) return true;

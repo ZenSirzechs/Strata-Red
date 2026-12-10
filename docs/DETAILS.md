@@ -865,6 +865,13 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
   configurations for these apps for you.
 - **Codex CLI:** [below](#the-responses-api-and-codex-cli).
 
+### Fast loop prefill
+
+Set `STRATA_LOOP_PREFILL_FAST=1` to run the loop's core layers once on the early part of a batched prompt read on
+one GPU. The last `STRATA_LOOP_PREFILL_TAIL` tokens of each read run the full loop. The default tail is 1,024 tokens.
+This also works when a read resumes from the conversation cache. Each pass keeps the attention keys and values it
+already had for the cached tokens. Periodic and rotating checkpoints resume after the first full-loop chunk.
+
 ### Conversation cache
 
 A request that continues a chat reads only the part after what the engine already holds: the live session, or one of the

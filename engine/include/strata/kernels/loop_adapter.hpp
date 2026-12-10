@@ -225,9 +225,9 @@ inline uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omeg
     return h < 2 ? h + 2 : h;
 }
 
-/// STRATA_LOOP_PREFILL_FAST=1 (opt-in experiment): a prompt's tokens but the last STRATA_LOOP_PREFILL_TAIL (default 1024)
-/// are prefilled with the core layers run once, the later passes' K/V and GDN state copied from pass 1.  Returns -1
-/// when the mode is off, else the tail length.  State made this way is not a fully looped one (see loop_cache_key).
+/// STRATA_LOOP_PREFILL_FAST=1 (opt-in experiment): run the core layers once for newly read tokens before the last
+/// STRATA_LOOP_PREFILL_TAIL (default 1024). Carry that range's K/V and the running state from the first pass.
+/// Returns -1 when the mode is off, else the configured tail length.
 inline int64_t loop_prefill_fast_tail() {
     const char* e = std::getenv("STRATA_LOOP_PREFILL_FAST");
     if (e == nullptr || e[0] == '\0' || e[0] == '0') return -1;
@@ -241,7 +241,8 @@ inline uint64_t loop_cache_key(int active_passes, float cd_omega, bool cd_thinki
     uint64_t k = loop_cache_key_for(la.loaded(), active_passes, cd_omega, cd_thinking, la.think_start_id, la.think_end_id);
     const int64_t fast_tail = k >= 2 ? loop_prefill_fast_tail() : -1;
     if (fast_tail >= 0) {   // a state made by the fast prefill must never be reused as a fully looped one (or one with another tail)
-        for (uint64_t v : {0x4c50464153540001ull, (uint64_t) fast_tail}) {
+        // Version 2 also excludes older images that may contain a checkpoint saved before the pass-state carry.
+        for (uint64_t v : {0x4c50464153540002ull, (uint64_t) fast_tail}) {
             for (int i = 0; i < 8; ++i) { k ^= (v >> (i * 8)) & 0xffu; k *= 1099511628211ull; }
         }
         if (k < 2) k += 2;

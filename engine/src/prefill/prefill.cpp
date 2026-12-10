@@ -70,6 +70,7 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/prefill/loan_rules.hpp"
 #endif
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/layer.hpp"
@@ -4606,26 +4607,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    // STRATA_LOOP_PREFILL_FAST=1 (opt-in): tokens [0, lpf_split) of this read run the loop's core layers ONCE (pass 0 only);
-    // the later passes' K/V and GDN state are carried over from pass 0 at the switch (below, at chunk lpf_split), and the
-    // last STRATA_LOOP_PREFILL_TAIL tokens run the full loop.  0: off (the chunks are exactly as before).
+    // STRATA_LOOP_PREFILL_FAST=1 (opt-in): tokens [pos0, pos0 + lpf_split) run the core layers once (pass 0 only).
+    // The later passes get that range's K/V and pass 0's running state at the split. The tail runs the full loop.
+    // lpf_split is relative to this read; 0 means off.
     int64_t lpf_split = 0;
 #ifdef STRATA_WITH_LOOP
     {
-        int64_t fast_tail = strata::kernels::loop_prefill_fast_tail();
-        if (fast_tail == 0) fast_tail = 1;   // (the switch happens at a chunk start: at least the last token runs the full loop)
+        const int64_t configured_tail = strata::kernels::loop_prefill_fast_tail();
+        const int64_t fast_tail = loan_rules::loop_prefill_split_tail(n, configured_tail);
         const auto& la_s = strata::kernels::loop_adapter();
         if (fast_tail >= 0 && la_s.loaded() && !loop_bypass_ && la_s.num_passes > 1 && cyc_vis_ == nullptr &&
-            hand_in_ == nullptr && next_ == nullptr && pos0 == 0 && LB <= la_s.core_start &&
-            (LE < 0 || LE >= la_s.core_end) && n > fast_tail && n - fast_tail > 0) {
+            hand_in_ == nullptr && next_ == nullptr && LB <= la_s.core_start && (LE < 0 || LE >= la_s.core_end)) {
             lpf_split = n - fast_tail;
-            std::fprintf(stderr, "strata prefill: STRATA_LOOP_PREFILL_FAST: tokens [0, %lld) run the core once, the last %lld the full loop\n",
-                         (long long) lpf_split, (long long) fast_tail);
-        } else if (fast_tail >= 0) {
+            std::fprintf(stderr, "strata prefill: STRATA_LOOP_PREFILL_FAST: tokens [%lld, %lld) run the core once, the last %lld the full loop\n",
+                         (long long) pos0, (long long) (pos0 + lpf_split), (long long) fast_tail);
+        } else if (configured_tail >= 0) {
             static bool said = false;
             if (!said) {
                 said = true;
-                std::fprintf(stderr, "strata prefill: STRATA_LOOP_PREFILL_FAST does not apply to this read (needs a loop adapter, a single stage, a start at 0 and more tokens than the tail): full loop\n");
+                std::fprintf(stderr, "strata prefill: STRATA_LOOP_PREFILL_FAST does not apply to this read (needs an active loop adapter, a single stage and more tokens than the tail): full loop\n");
             }
         }
     }
@@ -4694,7 +4694,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
         // waits for the later stages to read them)
-        if (c0 > 0 && hand_in_ == nullptr && stop_at_chunk && stop_at_chunk()) {
+        // A yielded read can be saved. Wait for the pass-state carry and the first full-loop chunk.
+        if (c0 > lpf_split && hand_in_ == nullptr && stop_at_chunk && stop_at_chunk()) {
             stopped_at_ = c0;
             break;
         }
@@ -4937,7 +4938,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // STRATA_LOOP_PREFILL_FAST: a chunk before the split runs the core's first pass only
         const bool chunk_fast = lpf_split > 0 && c0 < lpf_split;
         if (lpf_split > 0 && c0 == lpf_split) {
-            // the switch: the full loop starts here, so every later pass must already hold what pass 0 made for [0, p0)
+            // The full loop starts here. Carry this read's pass 0 state, keeping the later passes' cached prefix K/V.
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 err = "prefill: STRATA_LOOP_PREFILL_FAST: the device failed before the pass-state carry";
                 return false;
@@ -4953,7 +4954,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (xs.qsa_slot >= 0) {
                     const core::QsaState& from = ss.qsa_states[xs.layer / I_q];
                     const core::QsaState& to = ss.qsa_states[xs.qsa_slot];
-                    if (!core::conversation_kv_copy(from, to, g, p0, true, err)) { err = "prefill: STRATA_LOOP_PREFILL_FAST: " + err; return false; }
+                    if (!core::conversation_kv_copy(from, to, g, p0, true, err, false, pos0)) {
+                        err = "prefill: STRATA_LOOP_PREFILL_FAST: " + err;
+                        return false;
+                    }
                     // the indexer's running state (the raw tail of the block being filled, its block position) and the
                     // spare row: what a checkpoint restore sets (conversation_checkpoint_copy)
                     if (cudaMemcpy(to.idx_tail, from.idx_tail, zs.tail, cudaMemcpyDeviceToDevice) != cudaSuccess ||
@@ -9035,6 +9039,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             const auto toc2 = Clock::now();
+#ifdef STRATA_WITH_LOOP
+            // Like a layer-major sub-chunk, these rows can be reported before the session is ready for a checkpoint.
+            struct CheckpointScope {
+                bool* incomplete;
+                bool previous;
+                ~CheckpointScope() { if (incomplete) *incomplete = previous; }
+            } checkpoint_scope{chunk_fast ? &lm_mid_ : nullptr, lm_mid_};
+            if (chunk_fast) lm_mid_ = true;
+#endif
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();

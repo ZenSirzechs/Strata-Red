@@ -53,18 +53,28 @@ constexpr int64_t segment_tail(int64_t tokens, int64_t chunk, int64_t floor) {
     return tail_layout(tail_need(tokens, chunk, floor), floor);
 }
 
-/// segment_tail() for a read that may also be cut `split_tail` tokens before its end (STRATA_LOOP_PREFILL_FAST: the
-/// chunks stop at tokens - split_tail and the last split_tail tokens are chunks of their own).  The need is the larger
-/// of the unsplit read's and both parts', so the layout fits however the read is cut (a split that does not happen
-/// costs at most a larger tail, never an overrun).  split_tail <= 0: segment_tail().
-constexpr int64_t segment_tail_split(int64_t tokens, int64_t chunk, int64_t floor, int64_t split_tail) {
+/// The full-loop tail for an eligible read, in tokens relative to the start of that read. -1 means no split.
+/// The pass-state carry happens at the start of a chunk, so even a configured tail of zero runs one full-loop token.
+constexpr int64_t loop_prefill_split_tail(int64_t tokens, int64_t configured_tail) {
+    if (configured_tail < 0) return -1;
+    const int64_t tail = configured_tail == 0 ? 1 : configured_tail;
+    return tokens > tail ? tail : -1;
+}
+
+/// A split read's chunks stop at tokens - split_tail and the last split_tail tokens form a new segment.
+/// Cover both parts and the unsplit read. split_tail <= 0 means only the unsplit read.
+constexpr int64_t split_tail_need(int64_t tokens, int64_t chunk, int64_t floor, int64_t split_tail) {
     int64_t need = tail_need(tokens, chunk, floor);
     if (split_tail > 0 && tokens > split_tail) {
         const int64_t a = tail_need(tokens - split_tail, chunk, floor), b = tail_need(split_tail, chunk, floor);
         if (a > need) need = a;
         if (b > need) need = b;
     }
-    return tail_layout(need, floor);
+    return need;
+}
+
+constexpr int64_t segment_tail_split(int64_t tokens, int64_t chunk, int64_t floor, int64_t split_tail) {
+    return tail_layout(split_tail_need(tokens, chunk, floor, split_tail), floor);
 }
 
 /// The tail a lend carves a layout with, given the layout that is in place: GROW-ONLY while the layout's chunk stays.
@@ -82,8 +92,9 @@ constexpr int64_t next_tail(int64_t layout_chunk, int64_t layout_tail, int64_t w
 /// A loan carved for `lent_chunk` with room for `lent_tail` MMQ tokens serves a later segment of `tokens` (wanting
 /// chunks of `want`) without a new layout only if its chunk covers `want` AND the segment, read in the loan's own
 /// chunks (a layout always reads in its own chunk), needs no more tail than the loan holds.
-constexpr bool reuse_ok(int64_t want, int64_t tokens, int64_t lent_chunk, int64_t lent_tail, int64_t floor) {
-    return want <= lent_chunk && tail_need(tokens, lent_chunk, floor) <= lent_tail;
+constexpr bool reuse_ok(int64_t want, int64_t tokens, int64_t lent_chunk, int64_t lent_tail, int64_t floor,
+                        int64_t split_tail = -1) {
+    return want <= lent_chunk && split_tail_need(tokens, lent_chunk, floor, split_tail) <= lent_tail;
 }
 
 }  // namespace strata::prefill::loan_rules

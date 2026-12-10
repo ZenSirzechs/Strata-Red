@@ -16198,8 +16198,8 @@ int main(int argc, char** argv) {
             strata::core::progress_at("reading the prompt (batched), done up to token", done);
             strata::core::progress_beat();
             std::fflush(stdout);
-            // layer-major prefill: a sub-chunk before its super-chunk's end has the super-chunk's state - the
-            // checkpoint is taken at that end instead
+            // These callbacks also report chunks whose session cannot be checkpointed yet: layer-major sub-chunks
+            // and fast-loop chunks through the split, whose later passes still need the carry.
             const bool periodic_checkpoint = o.prompt_cache_every > 0 && done >= pp_next_check && !sp.layer_major_mid();
             // Keep the prefill's existing chunk geometry. One extra near-tail checkpoint
             // can serve a branch whose shared prefix ends before the final cached state.
@@ -22675,6 +22675,16 @@ int main(int argc, char** argv) {
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
                 // prompt needs, so a large chunk costs a short prompt nothing
+                // A single-stage loop read, including a continuation, cuts before its full-loop tail.
+                // Size both new and reused loans for that cut in the read's own token coordinates.
+                const int64_t lpf_split_tail =
+#ifdef STRATA_WITH_LOOP
+                    !multi_gpu && req_la.loaded() && req_loop_passes > 1
+                        ? strata::prefill::loan_rules::loop_prefill_split_tail(tokens, strata::kernels::loop_prefill_fast_tail())
+                        : -1;
+#else
+                    -1;
+#endif
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
                 // one GPU: equal chunks (equal_cut_rule.hpp), unless their loan would take more slots than today's cut
                 const bool eq_one_gpu = pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
@@ -22687,13 +22697,6 @@ int main(int argc, char** argv) {
                     (pf_plan_chunk <= 0 || pf_plan_chunk >= o.prefill_chunk))
                     pf_declined_eq = strata::prefill::equal_cut::declined_equal(tokens, o.prefill_chunk,
                                                                                 strata::prefill::Prefill::stream_all_min_tokens());
-                // STRATA_LOOP_PREFILL_FAST cuts a looped read before its last loop_prefill_fast_tail() tokens (prefill.cpp
-                // chunk_len): the lent tail must fit that cut too, or the short chunk before it overruns the layout
-                const int64_t lpf_split_tail = [] {
-                    const int64_t ft = strata::kernels::loop_prefill_fast_tail();
-                    const auto& la = strata::kernels::loop_adapter();
-                    return ft >= 0 && la.loaded() && la.num_passes > 1 ? (ft == 0 ? (int64_t) 1 : ft) : (int64_t) -1;
-                }();
                 if (eq_one_gpu) {
                     const int64_t want_today = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, false));
                     if (want_full != want_today && pf_parts[0].first >= 0) {
@@ -22738,9 +22741,8 @@ int main(int argc, char** argv) {
                             e = "prefill: active prompt loan overlaps unmapped elastic K/V slots";
                             return false;
                         }
-                        // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
-                        // chunk needs when it is read in the loan's own chunks
-                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                        // Reuse the loan only if it covers the segment's chunk and the fused tail, including the split.
+                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t, lpf_split_tail)
                                                          : want <= p.lent_chunk) continue;
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
@@ -23764,6 +23766,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
+                // The turn, root, message, pin and prompt-end cuts end their own reads, after any fast-loop carry.
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
