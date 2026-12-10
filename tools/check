@@ -159,23 +159,51 @@ def have_module(name):
 _vc_env = {}
 
 
-def msvc_env(base_env):
-    """On Windows the compiler is found through Visual Studio's vcvars64.bat when cl is not already on PATH."""
-    if shutil.which("cl", path=base_env.get("PATH")):
-        return base_env, ""
-    if "env" in _vc_env:
-        return _vc_env["env"], _vc_env["why"]
-    cands = []
+def vs_installs():
+    """Visual Studio installs with the C++ tools, newest first: what vswhere reports, then the usual folders of 18 (2026) and 2022."""
+    if "installs" in _vc_env:
+        return _vc_env["installs"]
+    found = []
     pf = [os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), os.environ.get("ProgramFiles", r"C:\Program Files")]
     vswhere = os.path.join(pf[0], "Microsoft Visual Studio", "Installer", "vswhere.exe")
     if os.path.exists(vswhere):
         out = subprocess.run([vswhere, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
                               "-property", "installationPath"], capture_output=True, text=True).stdout.strip()
         if out:
-            cands.append(os.path.join(out.splitlines()[0], "VC", "Auxiliary", "Build", "vcvars64.bat"))
-    for root in pf:
-        for edition in ("BuildTools", "Community", "Professional", "Enterprise"):
-            cands.append(os.path.join(root, "Microsoft Visual Studio", "2022", edition, "VC", "Auxiliary", "Build", "vcvars64.bat"))
+            found.append(out.splitlines()[0])
+    for version in ("18", "2022"):
+        for root in pf:
+            for edition in ("BuildTools", "Community", "Professional", "Enterprise"):
+                found.append(os.path.join(root, "Microsoft Visual Studio", version, edition))
+    _vc_env["installs"] = [d for i, d in enumerate(found) if os.path.isdir(d) and d not in found[:i]]
+    return _vc_env["installs"]
+
+
+def path_key(env):
+    """The name the PATH variable has in env (Windows keeps one of PATH, Path, ...; vcvars output may add another)."""
+    return next((k for k in env if k.upper() == "PATH"), "PATH")
+
+
+def vs_cmake_dirs():
+    """The CMake and Ninja that Visual Studio's "C++ CMake tools" component installs, for a Windows without them on PATH."""
+    dirs = []
+    for vs in vs_installs():
+        base = os.path.join(vs, "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake")
+        for sub in (os.path.join("CMake", "bin"), "Ninja"):
+            if os.path.isdir(os.path.join(base, sub)):
+                dirs.append(os.path.join(base, sub))
+        if dirs:
+            break
+    return dirs
+
+
+def msvc_env(base_env):
+    """On Windows the compiler is found through Visual Studio's vcvars64.bat when cl is not already on PATH."""
+    if shutil.which("cl", path=base_env.get(path_key(base_env))):
+        return base_env, ""
+    if "env" in _vc_env:
+        return _vc_env["env"], _vc_env["why"]
+    cands = [os.path.join(vs, "VC", "Auxiliary", "Build", "vcvars64.bat") for vs in vs_installs()]
     for bat in cands:
         if os.path.exists(bat):
             out = subprocess.run('cmd /c ""%s" >nul && set"' % bat, capture_output=True, text=True, shell=True).stdout
@@ -186,7 +214,7 @@ def msvc_env(base_env):
                     env[k] = v
             _vc_env["env"], _vc_env["why"] = env, ""
             return env, ""
-    _vc_env["env"], _vc_env["why"] = base_env, "no C++ compiler: cl is not on PATH and Visual Studio 2022's vcvars64.bat was not found"
+    _vc_env["env"], _vc_env["why"] = base_env, "no C++ compiler: cl is not on PATH and no Visual Studio (18 or 2022) vcvars64.bat was found"
     return base_env, _vc_env["why"]
 
 
@@ -239,13 +267,6 @@ def finish(res, rc, timed_out, log):
 
 def step_cmake(ctx):
     r = Result("cmake-cpu")
-    cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
-    if not cmake:
-        r.reason = "cmake is not installed"
-        return r
-    if not ninja:
-        r.reason = "ninja is not installed (the cpu-check preset uses the Ninja generator)"
-        return r
     env = ctx.scratch.env()
     if WIN:
         env, why = msvc_env(env)
@@ -254,6 +275,18 @@ def step_cmake(ctx):
             return r
     elif not any(shutil.which(c) for c in ("c++", "g++", "clang++")):
         r.reason = "no C++ compiler (c++, g++ or clang++) on PATH"
+        return r
+    key = path_key(env)
+    if WIN and not (shutil.which("cmake", path=env.get(key)) and shutil.which("ninja", path=env.get(key))):
+        # Visual Studio ships both; put them after PATH, so a cmake or ninja the user installed still wins.
+        env = dict(env)
+        env[key] = os.pathsep.join([env.get(key, "")] + vs_cmake_dirs())
+    cmake, ninja, ctest = (shutil.which(t, path=env.get(key)) for t in ("cmake", "ninja", "ctest"))
+    if not cmake or not ctest:
+        r.reason = "cmake is not installed (not on PATH%s)" % (", nor in Visual Studio's C++ CMake tools" if WIN else "")
+        return r
+    if not ninja:
+        r.reason = "ninja is not installed (the cpu-check preset uses the Ninja generator)"
         return r
     build = ctx.scratch.path("build-cpu-check")
     log = ctx.scratch.path("cmake-cpu.log")
@@ -268,7 +301,7 @@ def step_cmake(ctx):
             r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
             return finish(r, rc if rc is not None else 1, rc is None, log)
     junit = ctx.scratch.path("ctest.xml")
-    rc, _ = run_cmd([shutil.which("ctest"), "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
+    rc, _ = run_cmd([ctest, "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
                      "--timeout", "120", "--no-tests=error", "--output-junit", junit], ROOT, env, max(30, t - (time.time() - t0)), log)
     r.seconds = time.time() - t0
     if rc is None:
@@ -524,7 +557,7 @@ def main(argv=None):
                 r = Result(s)
                 r.status, r.reason = "failed", "tools/check itself failed: %r" % (e,)
                 r.failures.append(r.reason)
-            print("    %s %s" % (s, r.status), flush=True)
+            print("    %s %s%s" % (s, r.status, ": " + r.reason if r.status == "not run" and r.reason else ""), flush=True)
             results.append(r)
         print()
         print(table(results))
