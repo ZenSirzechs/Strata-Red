@@ -413,7 +413,10 @@ if(STRATA_CPU_X86)
   # Q4LITE_HAVE_RDNA23_AVX512 for it; on MSVC-style compilers it is compiled without its AVX-512 tier.
   target_sources(strata_kernels_cpu PRIVATE src/q4lite/q4_moe_cpu_rdna23_avx512.cpp)
   if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-    set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;${_strata_q4s_fp}")
+    # clang-cl drops /arch:AVX512 when the build also passes /clang:-march=<a CPU without AVX-512> (Red's znver3 build), so
+    # the AVX-512 features are named explicitly as well.
+    set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES COMPILE_OPTIONS
+      "/arch:AVX512;/clang:-mavx512f;/clang:-mavx512bw;/clang:-mavx512dq;/clang:-mavx512vl;/clang:-mavx512vnni;/clang:-mfma;/clang:-mf16c;${_strata_q4s_fp}")
   elseif(MSVC)
     # (cl.exe: that file spells restrict the GCC way)
     set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
