@@ -10,12 +10,13 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (620)
+## Switches you can turn on (622)
 
 Off unless you set them. The last column says where each one is described.
 
 | Setting | Value | Applies to | Described in |
 |---|---|---|---|
+| `STRATA_ADAPT_FETCH_DMA` | number | NVIDIA and AMD | - |
 | `STRATA_ADAPT_FETCH_MIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_ADAPT_OVERLAP` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_AMD_COMMUNITY_TUNING` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
@@ -636,6 +637,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_VRAM_FREE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_ZERO_COPY_COMBINE` | number | NVIDIA and AMD | - |
 
 ## Switches that go back to earlier behaviour (269)
 
@@ -832,7 +834,7 @@ version made it the default.
 | `STRATA_Q2_WARP` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
 | `STRATA_Q36_CHUNK` | number | NVIDIA and AMD | v0.2.16 | [QWEN36.md](QWEN36.md) |
 | `STRATA_Q36_KEEP_STAGING` | on / off | NVIDIA and AMD | v0.2.17 | - |
-| `STRATA_Q4S_XMX` | number | Intel Arc | - | - |
+| `STRATA_Q4S_XMX` | number | Intel Arc | v0.2.30 | - |
 | `STRATA_Q4_ATTN_EAGER` | on / off | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_D_ARGMAX` | on / off | NVIDIA and AMD | v0.2.28 | - |
 | `STRATA_Q4_D_HC` | on / off | NVIDIA and AMD | v0.2.28 | - |
